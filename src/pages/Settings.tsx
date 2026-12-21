@@ -123,18 +123,39 @@ export default function Settings() {
     mutationFn: async () => {
       if (!organizationId) throw new Error("Organização não encontrada");
       let imageUrl = messageImagePreview;
-      if (messageImageFile) {
-        const extension = messageImageFile.type === "image/png" ? "png" : "jpg";
-        const path = `${organizationId}/message-${crypto.randomUUID()}.${extension}`;
-        const { error } = await supabase.storage.from("logos").upload(path, messageImageFile, { upsert: false, contentType: messageImageFile.type });
+      let stage = "Leitura da imagem";
+      try {
+        if (messageImageFile) {
+          // Materialize mobile picker files before starting the network request.
+          const bytes = await messageImageFile.arrayBuffer();
+          if (!bytes.byteLength) throw new Error("Arquivo vazio. Escolha outra imagem.");
+          const extension = messageImageFile.type === "image/png" ? "png" : "jpg";
+          stage = "Envio da imagem ao armazenamento";
+          const path = `${organizationId}/message-${crypto.randomUUID()}.${extension}`;
+          const storage = supabase.storage.from("logos");
+          const { error } = await storage.upload(path, bytes, {
+            upsert: false, contentType: messageImageFile.type,
+          });
+          if (error) throw error;
+          imageUrl = storage.getPublicUrl(path).data.publicUrl;
+          // Reuse the uploaded URL if only the database update needs retrying.
+          setMessageImagePreview(imageUrl);
+          setMessageImageFile(null);
+        }
+        if (imageUrl?.startsWith("blob:")) throw new Error("Selecione a imagem novamente.");
+        stage = "Gravação das configurações da empresa";
+        const { data, error } = await supabase.from("organizations")
+          .update({ message_image_url: imageUrl, message_image_enabled: messageImageEnabled } as any)
+          .eq("id", organizationId).select("id").maybeSingle();
         if (error) throw error;
-        imageUrl = supabase.storage.from("logos").getPublicUrl(path).data.publicUrl;
+        if (!data) throw new Error("Nenhuma empresa atualizada. Verifique a permissão de edição.");
+      } catch (error) {
+        const detail = error && typeof error === "object" && "message" in error
+          ? String(error.message) : "Falha inesperada";
+        throw new Error(`${stage}: ${detail}`);
       }
-      const { error } = await supabase.from("organizations").update({ message_image_url: imageUrl, message_image_enabled: messageImageEnabled } as any).eq("id", organizationId);
-      if (error) throw error;
     },
     onSuccess: () => {
-      setMessageImageFile(null);
       queryClient.invalidateQueries({ queryKey: ["organization-membership"] });
       toast({ title: "Imagem das mensagens atualizada", description: "Será usada nos próximos envios de WhatsApp. A logo da empresa permanece separada." });
     },
