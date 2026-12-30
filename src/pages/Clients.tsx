@@ -1,4 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { clientChanges, invoiceChanges, confirmedClient } from "@/lib/clientEdit";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { Tables, TablesInsert } from "@/integrations/supabase/types";
@@ -99,6 +101,11 @@ export default function Clients() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [detailDialog, setDetailDialog] = useState<Client | null>(null);
   const [editingClient, setEditingClient] = useState<Client | null>(null);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [editSession, setEditSession] = useState(0);
+  const [planChoice, setPlanChoice] = useState<string>();
+  const cepRequest = useRef(0);
   const [form, setForm] = useState(emptyForm);
   const [msgDialog, setMsgDialog] = useState<{ phone: string; name: string } | null>(null);
   const [manualMsg, setManualMsg] = useState("");
@@ -152,32 +159,35 @@ export default function Clients() {
   const lookupCep = async (cep: string) => {
     const digits = cep.replace(/\D/g, "");
     if (digits.length !== 8) return;
+    const request = ++cepRequest.current;
     setCepLoading(true);
     try {
       const r = await fetch(`https://viacep.com.br/ws/${digits}/json/`);
       const j = await r.json();
+      if (request !== cepRequest.current) return;
       if (j && !j.erro) {
-        setAddr((a) => ({
+        setAddr((a) => a.cep !== digits ? a : ({
           ...a,
           cep: digits,
-          street: j.logradouro || a.street,
-          neighborhood: j.bairro || a.neighborhood,
-          city: j.localidade || a.city,
-          state: j.uf || a.state,
+          street: a.street !== addr.street ? a.street : j.logradouro || a.street,
+          neighborhood: a.neighborhood !== addr.neighborhood ? a.neighborhood : j.bairro || a.neighborhood,
+          city: a.city !== addr.city ? a.city : j.localidade || a.city,
+          state: a.state !== addr.state ? a.state : j.uf || a.state,
         }));
       } else {
         toast({ title: "CEP não encontrado", variant: "destructive" });
       }
     } catch {
-      toast({ title: "Erro ao consultar CEP", variant: "destructive" });
+      if (request === cepRequest.current) toast({ title: "Erro ao consultar CEP", variant: "destructive" });
     } finally {
-      setCepLoading(false);
+      if (request === cepRequest.current) setCepLoading(false);
     }
   };
 
   const composeAddress = () => {
     const parts: string[] = [];
     if (addr.street) parts.push(addr.street + (addr.number ? `, ${addr.number}` : ""));
+    else if (addr.number) parts.push(`Nº ${addr.number}`);
     if (addr.complement) parts.push(addr.complement);
     if (addr.neighborhood) parts.push(addr.neighborhood);
     if (addr.city || addr.state) parts.push(`${addr.city}${addr.state ? "/" + addr.state : ""}`);
@@ -342,33 +352,31 @@ export default function Clients() {
     enabled: !!detailDialog,
   });
 
-  // Fetch next pending invoice for editing client (to show due date)
-  const { data: editNextInvoice } = useQuery({
-    queryKey: ["edit-next-invoice", editingClient?.id],
+  // Keep the same snapshot until the user closes this edit session.
+  const { data: editNextInvoice, isLoading: invoiceLoading, isError: invoiceError, refetch: retryInvoice } = useQuery({
+    queryKey: ["edit-next-invoice", organizationId, editingClient?.id, editSession],
     queryFn: async () => {
-      if (!editingClient) return null;
+      if (!editingClient || !organizationId) return null;
       const { data, error } = await supabase
         .from("invoices")
-        .select("id, due_date, amount, status, plan_id")
+        .select("id, due_date, amount, status, plan_id, updated_at")
+        .eq("organization_id", organizationId)
         .eq("client_id", editingClient.id)
-        .in("status", ["pendente", "atrasada"])
-        .order("due_date", { ascending: true })
+        .eq("status", "aberto")
+        .is("paid_date", null)
+        .order("due_date")
+        .order("id")
         .limit(1)
         .maybeSingle();
       if (error) throw error;
       return data;
     },
-    enabled: !!editingClient,
+    enabled: !!editingClient && !!organizationId,
+    gcTime: 0,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
-
-  // Pré-preenche o plano da próxima fatura ao editar
-  useEffect(() => {
-    if (editingClient && editNextInvoice && !form.plan_id) {
-      const planId = (editNextInvoice as any).plan_id || "";
-      if (planId) setForm((f) => ({ ...f, plan_id: planId }));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editNextInvoice?.id]);
 
   const selectedPlan = plans.find((p) => p.id === form.plan_id);
   const invoiceAmount = form.custom_value
@@ -388,83 +396,30 @@ export default function Clients() {
       const finalAddress = composed || form.address || null;
 
       if (editingClient) {
-        // === EDIT: only update mutable fields. Preserve created_by ===
-        const updatePayload: any = {
-          name: form.name,
-          email: form.email || null,
-          phone: (form.phone || "").replace(/\D/g, "") || null,
-          document: (form.document || "").replace(/\D/g, "") || null,
-          address: finalAddress,
-          client_code: form.client_code || null,
-          status: form.status || "ativo",
-          updated_at: new Date().toISOString(),
-        };
-        // P2.3: admin pode reatribuir collector_id
-        if (isAdmin) {
-          updatePayload.collector_id = collectorId || null;
+        const patch = clientChanges(editingClient, { ...form, address: finalAddress || "" },
+          isAdmin ? collectorId : undefined);
+        const bill = invoiceChanges(editNextInvoice, form.due_date_full, planChoice, plans);
+        if (!Object.keys(patch).length && !Object.keys(bill).length) {
+          throw new Error("Nenhuma informação foi alterada.");
         }
-        const { error } = await supabase
-          .from("clients")
-          .update(updatePayload)
-          .eq("id", editingClient.id)
-          .eq("organization_id", organizationId);
-        if (error) throw error;
-
-        // P1: auditLog do update com diff de campos alterados
-        const diff: Record<string, { from: any; to: any }> = {};
-        const trackFields: (keyof typeof updatePayload)[] = ["name", "email", "phone", "document", "address", "client_code", "status"];
-        for (const f of trackFields) {
-          const before = (editingClient as any)[f] ?? null;
-          const after = updatePayload[f] ?? null;
-          if (before !== after) diff[f as string] = { from: before, to: after };
+        const { data, error } = await supabase.rpc("save_client_edit", {
+          p_org: organizationId, p_client: editingClient.id, p_version: editingClient.updated_at,
+          p_patch: patch, p_invoice: bill,
+        });
+        if (error) {
+          if (error.code === "23505") throw new Error("CPF/CNPJ, telefone ou código já cadastrado.");
+          if (error.code === "42501") throw new Error("Sem permissão para editar este cadastro. Confira o cobrador responsável.");
+          if (error.code === "P0001") throw new Error(error.message);
+          throw new Error("Não foi possível confirmar o cadastro. Confira a conexão e tente novamente.");
         }
-        if (Object.keys(diff).length > 0) {
-          auditLog({
-            action: "client.update",
-            organizationId,
-            details: { client_id: editingClient.id, diff },
-          });
-        }
-
-        // Update next invoice due date (apenas a próxima)
-        if (editNextInvoice?.id && form.due_date_full) {
-          await supabase
-            .from("invoices")
-            .update({ due_date: form.due_date_full })
-            .eq("id", editNextInvoice.id);
-        }
-
-        // P2: troca de plano propaga para TODAS faturas em aberto do cliente
-        if (editNextInvoice?.id && form.plan_id && form.plan_id !== editNextInvoice.plan_id) {
-          const newPlan = plans.find((p) => p.id === form.plan_id);
-          if (newPlan) {
-            const { error: bulkErr } = await supabase
-              .from("invoices")
-              .update({
-                plan_id: form.plan_id,
-                amount: Number(newPlan.price),
-                description: `${newPlan.name} - Mensalidade`,
-              })
-              .eq("organization_id", organizationId)
-              .eq("client_id", editingClient.id)
-              .eq("status", "aberto");
-            if (bulkErr) throw bulkErr;
-            auditLog({
-              action: "client.plan_change_bulk",
-              organizationId,
-              details: {
-                client_id: editingClient.id,
-                new_plan_id: form.plan_id,
-                new_amount: Number(newPlan.price),
-              },
-            });
-          }
-        } else if (editNextInvoice?.id && !form.plan_id && editNextInvoice.plan_id) {
-          await supabase
-            .from("invoices")
-            .update({ plan_id: null })
-            .eq("id", editNextInvoice.id);
-        }
+        const saved = confirmedClient(data, editingClient, patch);
+        await queryClient.cancelQueries({ queryKey: ["clients", organizationId] });
+        queryClient.setQueryData<Client[]>(["clients", organizationId], rows =>
+          rows?.map(row => row.id === saved.id ? saved : row));
+        void auditLog({
+          action: "client.update", organizationId,
+          details: { client_id: saved.id, fields: Object.keys(patch), invoice_id: bill.id, invoice_fields: Object.keys(bill) },
+        });
       } else {
         // === INSERT: full payload with creator info ===
         const phoneDigits = (form.phone || "").replace(/\D/g, "");
@@ -635,10 +590,16 @@ export default function Clients() {
       queryClient.invalidateQueries({ queryKey: ["dashboard-clients"] });
       queryClient.invalidateQueries({ queryKey: ["dashboard-financial"] });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      if (editingClient) {
+        for (const key of ["customer-panel", "customer-general", "customer-financial", "customer-logs", "client-invoices", "clients-min", "edit-next-invoice"]) {
+          void queryClient.invalidateQueries({ queryKey: [key] });
+        }
+      }
       toast({ title: editingClient ? "Cliente atualizado!" : "Cliente cadastrado com faturas geradas!" });
       closeDialog();
     },
     onError: (err: Error) => {
+      if (editingClient) void queryClient.invalidateQueries({ queryKey: ["clients", organizationId] });
       toast({ title: "Erro ao salvar", description: err.message, variant: "destructive" });
     },
   });
@@ -717,6 +678,8 @@ export default function Clients() {
   });
 
   const closeDialog = () => {
+    ++cepRequest.current;
+    setCepLoading(false);
     setDialogOpen(false);
     setEditingClient(null);
     setForm(emptyForm);
@@ -724,7 +687,11 @@ export default function Clients() {
     setCollectorId("");
   };
 
-  const openEdit = (client: Client) => {
+  const openEdit = useCallback((client: Client) => {
+    ++cepRequest.current;
+    setCepLoading(false);
+    setEditSession(n => n + 1);
+    setPlanChoice(undefined);
     setEditingClient(client);
     setForm({
       ...emptyForm,
@@ -739,10 +706,20 @@ export default function Clients() {
     setAddr({ cep: "", street: "", number: "", complement: "", neighborhood: "", city: "", state: "" });
     setCollectorId((client as any).collector_id || "");
     setDialogOpen(true);
-  };
+  }, []);
+
+  const requestedId = location.state?.editClientId;
+  useEffect(() => {
+    if (!requestedId || !organizationId || isLoading) return;
+    const client = clients.find(c => c.id === requestedId && c.organization_id === organizationId);
+    navigate(location.pathname, { replace: true, state: null });
+    if (client) openEdit(client);
+    else toast({ title: "Cadastro indisponível", description: "Confira se você tem acesso a este cliente.", variant: "destructive" });
+  }, [requestedId, isLoading, clients, organizationId, navigate, location.pathname, openEdit, toast]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (upsertMutation.isPending || cepLoading) return;
     // P0: validação Zod completa (nome, email, telefone, CPF/CNPJ, dia de vencimento)
     const parsed = clientSchema.safeParse({
       name: form.name,
@@ -769,6 +746,7 @@ export default function Clients() {
     const docDigits = (c.document || "").replace(/\D/g, "");
     return (
       c.name.toLowerCase().includes(q) ||
+      c.client_code?.toLowerCase().includes(q) ||
       c.email?.toLowerCase().includes(q) ||
       c.document?.toLowerCase().includes(q) ||
       (qDigits.length >= 3 && (phoneDigits.includes(qDigits) || docDigits.includes(qDigits)))
@@ -793,7 +771,7 @@ export default function Clients() {
             <h1 className="text-2xl font-bold text-foreground">Clientes</h1>
             <p className="text-sm text-muted-foreground">Gerencie seus clientes cadastrados</p>
           </div>
-          <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) closeDialog(); else setDialogOpen(true); }}>
+          <Dialog open={dialogOpen} onOpenChange={(open) => { if (upsertMutation.isPending) return; if (!open) closeDialog(); else setDialogOpen(true); }}>
             <DialogTrigger asChild>
               <Button className="gradient-primary text-primary-foreground">
                 <Plus className="h-4 w-4 mr-2" /> Novo Cliente
@@ -803,7 +781,8 @@ export default function Clients() {
               <DialogHeader>
                 <DialogTitle>{editingClient ? "Editar Cliente" : "Novo Cliente"}</DialogTitle>
               </DialogHeader>
-              <form onSubmit={handleSubmit} className="space-y-5 mt-2">
+              <form onSubmit={handleSubmit}>
+                <fieldset className="space-y-5 mt-2 min-w-0" disabled={upsertMutation.isPending}>
                 {/* Dados Pessoais */}
                 <div className="space-y-3">
                   <p className="text-sm font-semibold text-foreground flex items-center gap-2">
@@ -854,6 +833,8 @@ export default function Clients() {
                             value={addr.cep ? addr.cep.replace(/(\d{5})(\d{0,3}).*/, "$1-$2").replace(/-$/, "") : ""}
                             onChange={(e) => {
                               const d = e.target.value.replace(/\D/g, "").slice(0, 8);
+                              ++cepRequest.current;
+                              setCepLoading(false);
                               setAddr((a) => ({ ...a, cep: d }));
                               if (d.length === 8) lookupCep(d);
                             }}
@@ -931,8 +912,9 @@ export default function Clients() {
                     <div className="space-y-2">
                       <Label>Plano</Label>
                       <Select
-                        value={form.plan_id || "none"}
-                        onValueChange={(v) => setForm({ ...form, plan_id: v === "none" ? "" : v })}
+                        disabled={!editNextInvoice || invoiceError}
+                        value={(planChoice ?? editNextInvoice?.plan_id) || "none"}
+                        onValueChange={(v) => setPlanChoice(v === "none" ? "" : v)}
                       >
                         <SelectTrigger><SelectValue placeholder="Sem plano" /></SelectTrigger>
                         <SelectContent>
@@ -945,16 +927,20 @@ export default function Clients() {
                         </SelectContent>
                       </Select>
                       <p className="text-xs text-muted-foreground">
-                        Atualiza a próxima fatura em aberto com o valor do plano selecionado.
+                        {invoiceLoading ? "Buscando próxima fatura…" : invoiceError ? "Falha ao consultar a fatura." :
+                          !editNextInvoice ? "Sem fatura em aberto. Você pode editar os dados do cliente." :
+                          "A troca de plano altera o valor apenas da próxima fatura em aberto. Remover o plano mantém o valor."}
                       </p>
                     </div>
                   )}
+                  {editingClient && invoiceError && <Button type="button" variant="outline" onClick={() => retryInvoice()}>Consultar fatura de novo</Button>}
                   {/* Due date - visible when editing */}
                   {editingClient && (
                     <div className="space-y-2">
                       <Label>Próximo Vencimento</Label>
                       <Input
                         type="date"
+                        disabled={!editNextInvoice || invoiceError}
                         value={form.due_date_full || editNextInvoice?.due_date || ""}
                         onChange={(e) => setForm({ ...form, due_date_full: e.target.value })}
                       />
@@ -1112,10 +1098,11 @@ export default function Clients() {
 
                 <div className="flex justify-end gap-2 pt-2">
                   <Button type="button" variant="outline" onClick={closeDialog}>Cancelar</Button>
-                  <Button type="submit" className="gradient-primary text-primary-foreground" disabled={upsertMutation.isPending}>
+                  <Button type="submit" className="gradient-primary text-primary-foreground" disabled={upsertMutation.isPending || cepLoading}>
                     {upsertMutation.isPending ? "Salvando..." : "Salvar"}
                   </Button>
                 </div>
+                </fieldset>
               </form>
             </DialogContent>
           </Dialog>

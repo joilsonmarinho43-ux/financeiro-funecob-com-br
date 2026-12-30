@@ -10,10 +10,10 @@ export function CustomerGeneralTab({ client }: { client: any }) {
     queryFn: async () => {
       const [{ data: lastPaid }, { data: nextOpen }, { data: lastPlan }] = await Promise.all([
         supabase.from("invoices").select("paid_date, amount").eq("client_id", client.id).eq("status", "pago").order("paid_date", { ascending: false }).limit(1).maybeSingle(),
-        supabase.from("invoices").select("due_date, amount, plan_id, plans(name)").eq("client_id", client.id).eq("status", "aberto").order("due_date", { ascending: true }).limit(1).maybeSingle(),
+        supabase.from("invoices").select("due_date, amount, plan_id, plans(name, price)").eq("client_id", client.id).eq("status", "aberto").is("paid_date", null).order("due_date").order("id").limit(1).maybeSingle(),
         supabase.from("invoices").select("plan_id, plans(name, price)").eq("client_id", client.id).not("plan_id", "is", null).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       ]);
-      return { lastPaid, nextOpen, plan: (lastPlan?.plans as any) };
+      return { lastPaid, nextOpen, plan: (nextOpen ? nextOpen.plans : lastPlan?.plans) };
     },
     enabled: !!client?.id,
     staleTime: 60 * 1000,
