@@ -1,6 +1,10 @@
-import { describe, expect, it, vi, afterEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { checkSession, resumeSession, shouldResume, isSessionError, needsReview, nextWindow, retryCount } from "../../supabase/functions/_shared/whatsappSession";
 
+// O ambiente jsdom dos testes de UI não expõe AbortSignal.timeout do Deno.
+beforeEach(() => {
+  vi.stubGlobal("AbortSignal", { timeout: () => new AbortController().signal });
+});
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 const base = "https://provider.invalid";
 const saved = { status: "connected", recovery_attempts: 0, recovery_after: null };
