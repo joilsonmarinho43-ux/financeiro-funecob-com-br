@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import Clients from "@/pages/Clients";
 import Settings from "@/pages/Settings";
 import { invoiceChanges } from "@/lib/clientEdit";
+import * as photos from "@/lib/messageImage";
 import { readMessagePhoto, uploadMessagePhoto, verifyOrganization } from "@/lib/messageImage";
 
 const { from, rpc, toast, bucket, org, photo } = vi.hoisted(() => ({
@@ -23,7 +24,7 @@ vi.mock("@/lib/auditLog", () => ({ auditLog: vi.fn() }));
 
 const initial = { id: "one", name: "Exemplo", status: "ativo", organization_id: "company", created_at: "2025-01-01",
   updated_at: "2026-01-01", phone: "+55 (11) 90000-0000", address: "Rua A", collector_id: null };
-const invoice = { id: "bill", updated_at: "2026-01-01", due_date: "2030-02-01", plan_id: "plan", status: "aberto" };
+const invoice = { id: "bill", amount: 18, updated_at: "2026-01-01", due_date: "2030-02-01", plan_id: "plan", status: "aberto" };
 const bytes = new Uint8Array([255,216,255,0]).buffer;
 const update = vi.fn();
 const eq = vi.fn();
@@ -58,7 +59,7 @@ beforeEach(() => {
     return { data: client };
   });
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("customer editor", () => {
   it("opens the requested record, saves only the edit and refreshes the list", async () => {
@@ -74,6 +75,18 @@ describe("customer editor", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getAllByText("Exemplo novo").length).toBeGreaterThan(0);
     expect(client.phone).toBe(initial.phone);
+  });
+  it("only unlinks the plan when Sem plano is explicitly chosen", async () => {
+    render(wrapper(<Clients />));
+    await screen.findByDisplayValue(invoice.due_date);
+    const select = screen.getByLabelText("Plano");
+    expect(select).toHaveValue(invoice.plan_id);
+    fireEvent.change(select, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Salvar" }));
+    await waitFor(() => expect(rpc).toHaveBeenCalledWith("save_client_edit", expect.objectContaining({
+      p_patch: {}, p_invoice: { id: invoice.id, updated_at: invoice.updated_at, plan_id: null },
+    })));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
   it("keeps the draft open when no row was updated", async () => {
     rpc.mockImplementation(async name => ({ data: name === "has_role" ? false : null }));
@@ -103,6 +116,30 @@ describe("WhatsApp photo", () => {
     await waitFor(() => expect(update).toHaveBeenCalledWith({ message_image_url: photo, message_image_enabled: true }));
     expect(bucket.download).toHaveBeenCalledWith("company/message-a.jpg");
     expect(eq).toHaveBeenCalledWith("id", org.id);
+    await waitFor(() => expect(screen.queryByText(/Alteração pendente/)).toBeNull());
+    expect(screen.getByAltText("Logo")).toHaveAttribute("src", org.logo_url);
+  });
+  it("keeps a newly selected photo across a refresh and saves the verified URL", async () => {
+    class TestURL extends URL {
+      static createObjectURL = vi.fn(() => "blob:local");
+      static revokeObjectURL = vi.fn();
+    }
+    vi.stubGlobal("URL", TestURL);
+    const file = new File([bytes], "photo.jpg", { type: "image/jpeg" });
+    Object.defineProperty(file, "arrayBuffer", { value: async () => bytes });
+    vi.spyOn(photos, "prepareMessagePhoto").mockResolvedValue(file);
+    const { rerender } = render(wrapper(<Settings />));
+    const input = screen.getByLabelText("Foto para mensagens");
+    fireEvent.change(input, { target: { files: [file] } });
+    expect(await screen.findByAltText("Foto do WhatsApp")).toHaveAttribute("src", "blob:local");
+    rerender(wrapper(<Settings />));
+    expect(screen.getByAltText("Foto do WhatsApp")).toHaveAttribute("src", "blob:local");
+    fireEvent.click(screen.getByText("Salvar Configurações"));
+    await waitFor(() => expect(update).toHaveBeenCalledWith({
+      message_image_enabled: true, message_image_url: expect.stringContaining("/company/message-"),
+    }));
+    expect(bucket.upload).toHaveBeenCalledTimes(1);
+    expect(bucket.download).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByText(/Alteração pendente/)).toBeNull());
     expect(screen.getByAltText("Logo")).toHaveAttribute("src", org.logo_url);
   });

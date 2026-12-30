@@ -780,6 +780,7 @@ export default function Clients() {
             <DialogContent className="sm:max-w-2xl max-h-[90vh] overflow-y-auto">
               <DialogHeader>
                 <DialogTitle>{editingClient ? "Editar Cliente" : "Novo Cliente"}</DialogTitle>
+                <DialogDescription className="sr-only">{editingClient ? "Confira os dados e a próxima fatura em aberto antes de salvar." : "Preencha os dados do novo cliente."}</DialogDescription>
               </DialogHeader>
               <form onSubmit={handleSubmit}>
                 <fieldset className="space-y-5 mt-2 min-w-0" disabled={upsertMutation.isPending}>
@@ -877,7 +878,7 @@ export default function Clients() {
                   {isAdmin && (
                     <div className="space-y-2">
                       <Label>Cobrador responsável</Label>
-                      <Select value={collectorId || "none"} onValueChange={(v) => setCollectorId(v === "none" ? "" : v)}>
+                      <Select value={collectorId || "none"} onValueChange={(v) => { if (v) setCollectorId(v === "none" ? "" : v); }}>
                         <SelectTrigger><SelectValue placeholder="Não atribuído" /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="none">Não atribuído (visível para todos da org)</SelectItem>
@@ -897,7 +898,7 @@ export default function Clients() {
                   {editingClient && (
                     <div className="space-y-2">
                       <Label>Status</Label>
-                      <Select value={form.status} onValueChange={(v) => setForm({ ...form, status: v })}>
+                      <Select value={form.status} onValueChange={(v) => { if (v) setForm({ ...form, status: v }); }}>
                         <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="ativo">Ativo</SelectItem>
@@ -910,22 +911,20 @@ export default function Clients() {
                   {/* Plano - visible when editing (atualiza próxima fatura em aberto) */}
                   {editingClient && (
                     <div className="space-y-2">
-                      <Label>Plano</Label>
-                      <Select
+                      <Label htmlFor="edit-plan">Plano</Label>
+                      {/* Only an explicit user change may unlink a plan. Keep the current
+                          value while options load, including archived plans. */}
+                      <select id="edit-plan" className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-50"
                         disabled={!editNextInvoice || invoiceError}
-                        value={(planChoice ?? editNextInvoice?.plan_id) || "none"}
-                        onValueChange={(v) => setPlanChoice(v === "none" ? "" : v)}
+                        value={planChoice ?? editNextInvoice?.plan_id ?? ""}
+                        onChange={event => setPlanChoice(event.currentTarget.value)}
                       >
-                        <SelectTrigger><SelectValue placeholder="Sem plano" /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="none">Sem plano</SelectItem>
-                          {plans.map((p) => (
-                            <SelectItem key={p.id} value={p.id}>
-                              {p.name} — {formatCurrency(Number(p.price))}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
+                        <option value="">Sem plano</option>
+                        {editNextInvoice?.plan_id && !plans.some(p => p.id === editNextInvoice.plan_id) && (
+                          <option value={editNextInvoice.plan_id}>Plano atual — {formatCurrency(Number(editNextInvoice.amount))}</option>
+                        )}
+                        {plans.map(p => <option key={p.id} value={p.id}>{p.name} — {formatCurrency(Number(p.price))}</option>)}
+                      </select>
                       <p className="text-xs text-muted-foreground">
                         {invoiceLoading ? "Buscando próxima fatura…" : invoiceError ? "Falha ao consultar a fatura." :
                           !editNextInvoice ? "Sem fatura em aberto. Você pode editar os dados do cliente." :
