@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useOrganization } from "@/hooks/useOrganization";
 import { formatDateBR } from "@/lib/format";
@@ -10,6 +10,7 @@ import { toast } from "@/hooks/use-toast";
 
 export function CustomerSystemTab({ client, onClose }: { client: any; onClose: () => void }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { organizationId } = useOrganization();
 
   const { data: logs, isLoading } = useQuery({
@@ -36,15 +37,24 @@ export function CustomerSystemTab({ client, onClose }: { client: any; onClose: (
     const newStatus = client.status === "ativo" ? "inativo" : "ativo";
     const verb = newStatus === "inativo" ? "bloquear" : "reativar";
     if (!window.confirm(`Deseja ${verb} este cliente?`)) return;
-    const { error } = await supabase.from("clients").update({ status: newStatus }).eq("id", client.id).eq("organization_id", organizationId!);
-    if (error) toast({ title: "Erro", description: error.message, variant: "destructive" });
-    else toast({ title: `Cliente ${newStatus === "inativo" ? "bloqueado" : "reativado"}` });
+    if (!organizationId) return;
+    const { data, error } = await supabase.from("clients").update({ status: newStatus })
+      .eq("id", client.id).eq("organization_id", organizationId).eq("updated_at", client.updated_at)
+      .select("id, status").maybeSingle();
+    for (const key of ["clients", "customer-panel", "clients-min", "dashboard-clients"]) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+    if (error || !data || data.status !== newStatus) {
+      toast({ title: "Não foi possível alterar o status", description: "Confira se o cadastro mudou e se você tem permissão para editar.", variant: "destructive" });
+      return;
+    }
+    toast({ title: `Cliente ${newStatus === "inativo" ? "bloqueado" : "reativado"}` });
   };
 
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-2 gap-2">
-        <Button variant="outline" className="justify-start gap-2 h-auto py-2.5" onClick={() => { navigate("/clients"); onClose(); }}>
+        <Button variant="outline" className="justify-start gap-2 h-auto py-2.5" onClick={() => { onClose(); navigate("/clientes", { state: { editClientId: client.id } }); }}>
           <Pencil className="h-4 w-4 text-primary" />
           <span className="text-xs">Editar cliente</span>
         </Button>
@@ -52,7 +62,7 @@ export function CustomerSystemTab({ client, onClose }: { client: any; onClose: (
           <Ban className="h-4 w-4 text-destructive" />
           <span className="text-xs">{client.status === "ativo" ? "Bloquear" : "Reativar"}</span>
         </Button>
-        <Button variant="outline" className="justify-start gap-2 h-auto py-2.5 col-span-2" onClick={() => { navigate("/system-logs"); onClose(); }}>
+        <Button variant="outline" className="justify-start gap-2 h-auto py-2.5 col-span-2" onClick={() => { navigate("/logs"); onClose(); }}>
           <ScrollText className="h-4 w-4" />
           <span className="text-xs">Ver logs do sistema</span>
         </Button>

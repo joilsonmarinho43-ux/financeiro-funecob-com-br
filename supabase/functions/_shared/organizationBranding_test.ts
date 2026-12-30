@@ -67,3 +67,31 @@ Deno.test("v2 media fallback only follows explicit schema rejection", async () =
     assert(calls[1].body.mediatype === "image" && !calls[1].body.mediaMessage, "v2 envelope");
   });
 });
+
+Deno.test("a verified custom photo takes precedence over the company logo", async () => {
+  const original = globalThis.fetch;
+  const payloads: any[] = [];
+  globalThis.fetch = async (_, init) => {
+    payloads.push(JSON.parse(String(init?.body)));
+    return Response.json({ key: { id: "custom-photo" } });
+  };
+  const org = { name: "Sol da Vida", logo_url: SOL_DA_VIDA_LOGO, message_image_enabled: true,
+    message_image_url: "https://example.invalid/storage/v1/object/public/logos/company/message-photo.jpg" };
+  const supabase = {
+    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: org }) }) }) }),
+    storage: { from: () => ({ download: (path: string) => {
+      assert(path === "company/message-photo.jpg", "the selected photo must be used");
+      return { data: new Blob([new Uint8Array([255, 216, 255, 0])]) };
+    } }) },
+  };
+  try {
+    const send = () => sendEvolutionText("https://example.invalid/message/sendText/test", "test", "000", "Olá", { supabase, organizationId: "company" });
+    await send();
+    assert(payloads.length === 1 && payloads[0]?.mediaMessage?.media === "/9j/AA==", "selected JPEG replaces the PNG");
+    org.message_image_enabled = false;
+    await send();
+    assert(payloads.length === 2 && payloads[1]?.textMessage?.text === "Olá", "disabled image sends text only");
+  } finally {
+    globalThis.fetch = original;
+  }
+});

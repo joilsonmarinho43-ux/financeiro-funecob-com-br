@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Progress } from "@/components/ui/progress";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -1616,6 +1617,9 @@ export default function WhatsApp() {
         <div>
           <h1 className="text-2xl font-bold text-foreground">WhatsApp</h1>
           <p className="text-sm text-muted-foreground">Gerencie mensagens, campanhas e instâncias</p>
+          <Button asChild variant="outline" size="sm" className="mt-3">
+            <Link to="/configuracoes#imagem-whatsapp">Imagem das mensagens</Link>
+          </Button>
         </div>
 
         <Tabs value={tab} onValueChange={setTab}>

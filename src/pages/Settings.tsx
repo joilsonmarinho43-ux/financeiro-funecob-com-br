@@ -1,4 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { useLocation } from "react-router-dom";
+import type { Tables } from "@/integrations/supabase/types";
+import { prepareMessagePhoto, readMessagePhoto, storedPhotoName, uploadMessagePhoto, verifyOrganization } from "@/lib/messageImage";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { AppLayout } from "@/components/AppLayout";
@@ -12,53 +15,63 @@ import { useOrganization } from "@/hooks/useOrganization";
 import { Building2, Upload, Palette, Tag, Save, X, Key, Copy, Check, ScanBarcode, RefreshCw, Download, Plug } from "lucide-react";
 import JSZip from "jszip";
 
+type Organization = Tables<"organizations">;
+type SaveScope = "logo" | "message" | "all";
+
 export default function Settings() {
   const { organization, organizationId, isLoading } = useOrganization();
+  if (!organization || organization.id !== organizationId) {
+    return <AppLayout><p className="p-6">{isLoading ? "Carregando empresa…" : "Empresa indisponível. Reabra a página."}</p></AppLayout>;
+  }
+  return <CompanySettings key={organization.id} initial={organization} />;
+}
+
+// A refetch (e.g. returning from the phone gallery) must not replace unsaved drafts.
+function CompanySettings({ initial }: { initial: Organization }) {
+  const [organization, setOrganization] = useState(initial);
+  const organizationId = organization.id;
   const { toast } = useToast();
   const queryClient = useQueryClient();
-
-  const [name, setName] = useState("");
-  const [niche, setNiche] = useState("funeraria");
-  const [cnpj, setCnpj] = useState("");
-  const [address, setAddress] = useState("");
-  const [supportPhone, setSupportPhone] = useState("");
-  const [primaryColor, setPrimaryColor] = useState("#0ea5e9");
-  const [secondaryColor, setSecondaryColor] = useState("#1e293b");
-  const [logoPreview, setLogoPreview] = useState<string | null>(null);
-  const [messageImageFile, setMessageImageFile] = useState<File | null>(null);
-  const [messageImagePreview, setMessageImagePreview] = useState<string | null>(null);
-  const [messageImageEnabled, setMessageImageEnabled] = useState(true);
+  const { hash } = useLocation();
+  const [name, setName] = useState(initial.name || "");
+  const [niche, setNiche] = useState(initial.niche || "funeraria");
+  const [cnpj, setCnpj] = useState(initial.cnpj || "");
+  const [address, setAddress] = useState(initial.address || "");
+  const [supportPhone, setSupportPhone] = useState(initial.support_phone || "");
+  const [primaryColor, setPrimaryColor] = useState(initial.primary_color || "#0ea5e9");
+  const [secondaryColor, setSecondaryColor] = useState(initial.secondary_color || "#1e293b");
+  const [logoPreview, setLogoPreview] = useState<string | null>(initial.logo_url);
   const [logoFile, setLogoFile] = useState<File | null>(null);
+  const [messageImageFile, setMessageImageFile] = useState<File | null>(null);
+  const [messageImagePreview, setMessageImagePreview] = useState<string | null>(initial.message_image_url);
+  const [messageImageEnabled, setMessageImageEnabled] = useState(initial.message_image_enabled !== false);
+  const [preparing, setPreparing] = useState(false);
+  const [photoError, setPhotoError] = useState("");
+  const photoInput = useRef<HTMLInputElement>(null);
+  const logoDirty = !!logoFile || logoPreview !== organization.logo_url;
+  const messageDirty = !!messageImageFile || messageImagePreview !== organization.message_image_url ||
+    messageImageEnabled !== organization.message_image_enabled;
+
+  useEffect(() => {
+    if (hash === "#imagem-whatsapp") {
+      document.getElementById("imagem-whatsapp")?.scrollIntoView?.({ block: "center" });
+    }
+  }, [hash]);
 
   useEffect(() => () => {
     if (logoPreview?.startsWith("blob:")) URL.revokeObjectURL(logoPreview);
   }, [logoPreview]);
 
-  useEffect(() => {
-    if (organization) {
-      const org = organization as any;
-      setName(org.name || "");
-      setNiche(org.niche || "funeraria");
-      setCnpj(org.cnpj || "");
-      setAddress(org.address || "");
-      setSupportPhone(org.support_phone || "");
-      setPrimaryColor(org.primary_color || "#0ea5e9");
-      setSecondaryColor(org.secondary_color || "#1e293b");
-      setLogoPreview(org.logo_url || null);
-      setMessageImagePreview(org.message_image_url || null);
-      setMessageImageEnabled(org.message_image_enabled !== false);
-    }
-  }, [organization]);
+  useEffect(() => () => {
+    if (messageImagePreview?.startsWith("blob:")) URL.revokeObjectURL(messageImagePreview);
+  }, [messageImagePreview]);
 
   const handleLogoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
-    if (!["image/png", "image/jpeg"].includes(file.type)) {
-      toast({ title: "Formato inválido", description: "Escolha uma imagem PNG ou JPG", variant: "destructive" });
-      return;
-    }
-    if (file.size > 2 * 1024 * 1024) {
-      toast({ title: "Arquivo muito grande", description: "Máximo 2MB", variant: "destructive" });
+    if (!["image/png", "image/jpeg"].includes(file.type) || !file.size || file.size > 2 * 1024 * 1024) {
+      toast({ title: "Escolha uma logo PNG ou JPG de até 2 MB.", variant: "destructive" });
       return;
     }
     setLogoFile(file);
@@ -70,138 +83,90 @@ export default function Settings() {
     setLogoPreview(null);
   };
 
-  const selectedLogoUrl = async () => {
-    if (!organizationId) throw new Error("Organização não encontrada");
-    let logoUrl = (organization as any)?.logo_url || null;
-
-    if (logoFile) {
-      const ext = logoFile.type === "image/png" ? "png" : "jpg";
-      const path = `${organizationId}/logo-${crypto.randomUUID()}.${ext}`;
-      const { error: uploadErr } = await supabase.storage
-        .from("logos")
-        .upload(path, logoFile, { upsert: false, contentType: logoFile.type });
-      if (uploadErr) throw uploadErr;
-      const { data: urlData } = supabase.storage.from("logos").getPublicUrl(path);
-      logoUrl = urlData.publicUrl;
-    } else if (!logoPreview) {
-      logoUrl = null;
-    }
-
-    return logoUrl;
-  };
-
-  const saveLogoMutation = useMutation({
-    mutationFn: async () => {
-      const logoUrl = await selectedLogoUrl();
-      const { error } = await supabase.from("organizations").update({ logo_url: logoUrl }).eq("id", organizationId!);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      setLogoFile(null);
-      queryClient.invalidateQueries({ queryKey: ["organization-membership"] });
-      toast({ title: "Logo atualizada", description: "Logo do aplicativo, portal e recibos atualizada." });
-    },
-    onError: (error: Error) => toast({ title: "Erro ao salvar logo", description: error.message, variant: "destructive" }),
-  });
-
-  useEffect(() => () => {
-    if (messageImagePreview?.startsWith("blob:")) URL.revokeObjectURL(messageImagePreview);
-  }, [messageImagePreview]);
-
-  const handleMessageImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!["image/png", "image/jpeg"].includes(file.type) || file.size > 2 * 1024 * 1024) {
-      toast({ title: "Imagem inválida", description: "Use PNG ou JPG de até 2 MB", variant: "destructive" });
-      return;
-    }
-    setMessageImageFile(file);
-    setMessageImagePreview(URL.createObjectURL(file));
-  };
-
-  const saveMessageImageMutation = useMutation({
-    mutationFn: async () => {
-      if (!organizationId) throw new Error("Organização não encontrada");
-      let imageUrl = messageImagePreview;
-      let stage = "Leitura da imagem";
-      try {
-        if (messageImageFile) {
-          // Materialize mobile picker files before starting the network request.
-          const bytes = await messageImageFile.arrayBuffer();
-          if (!bytes.byteLength) throw new Error("Arquivo vazio. Escolha outra imagem.");
-          const extension = messageImageFile.type === "image/png" ? "png" : "jpg";
-          stage = "Envio da imagem ao armazenamento";
-          const path = `${organizationId}/message-${crypto.randomUUID()}.${extension}`;
-          const storage = supabase.storage.from("logos");
-          const { error } = await storage.upload(path, bytes, {
-            upsert: false, contentType: messageImageFile.type,
-          });
-          if (error) throw error;
-          imageUrl = storage.getPublicUrl(path).data.publicUrl;
-          // Reuse the uploaded URL if only the database update needs retrying.
-          setMessageImagePreview(imageUrl);
-          setMessageImageFile(null);
-        }
-        if (imageUrl?.startsWith("blob:")) throw new Error("Selecione a imagem novamente.");
-        stage = "Gravação das configurações da empresa";
-        const { data, error } = await supabase.from("organizations")
-          .update({ message_image_url: imageUrl, message_image_enabled: messageImageEnabled } as any)
-          .eq("id", organizationId).select("id").maybeSingle();
-        if (error) throw error;
-        if (!data) throw new Error("Nenhuma empresa atualizada. Verifique a permissão de edição.");
-      } catch (error) {
-        const detail = error && typeof error === "object" && "message" in error
-          ? String(error.message) : "Falha inesperada";
-        throw new Error(`${stage}: ${detail}`);
+  const chooseMessagePhoto = async (file?: File) => {
+    setPreparing(true);
+    setPhotoError("");
+    try {
+      if (file) {
+        const prepared = await prepareMessagePhoto(file);
+        setMessageImageFile(prepared);
+        setMessageImagePreview(URL.createObjectURL(prepared));
+      } else {
+        const bucket = supabase.storage.from("logos");
+        const { data, error } = await bucket.list(organizationId, {
+          search: "message-", limit: 20, sortBy: { column: "created_at", order: "desc" },
+        });
+        if (error) throw new Error("Não foi possível consultar as fotos da empresa.");
+        const previous = data?.find(item => storedPhotoName(item.name));
+        if (!previous) throw new Error("Não há foto anterior disponível. Escolha uma foto no celular.");
+        const url = await readMessagePhoto(bucket, organizationId, previous.name);
+        setMessageImageFile(null);
+        setMessageImagePreview(url);
       }
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["organization-membership"] });
-      toast({ title: "Imagem das mensagens atualizada", description: "Será usada nos próximos envios de WhatsApp. A logo da empresa permanece separada." });
-    },
-    onError: (error: Error) => toast({ title: "Erro ao salvar imagem das mensagens", description: error.message, variant: "destructive" }),
-  });
+      setMessageImageEnabled(true);
+    } catch (error) {
+      setPhotoError(error instanceof Error ? error.message : "Não foi possível abrir a foto.");
+    } finally {
+      setPreparing(false);
+    }
+  };
 
   const saveMutation = useMutation({
-    mutationFn: async () => {
-      if (!organizationId) throw new Error("Organização não encontrada");
-
-      const logoUrl = await selectedLogoUrl();
-
-      const { error } = await supabase
-        .from("organizations")
-        .update({
-          name,
-          niche,
-          cnpj: cnpj || null,
-          address: address || null,
-          support_phone: supportPhone || null,
-          primary_color: primaryColor,
-          secondary_color: secondaryColor,
-          logo_url: logoUrl,
-        } as any)
-        .eq("id", organizationId);
-      if (error) throw error;
+    mutationFn: async (scope: SaveScope) => {
+      const changes: Partial<Organization> = {};
+      if (scope === "all") {
+        if (name !== organization.name) changes.name = name;
+        if (niche !== organization.niche) changes.niche = niche;
+        if (cnpj !== (organization.cnpj || "")) changes.cnpj = cnpj || null;
+        if (address !== (organization.address || "")) changes.address = address || null;
+        if (supportPhone !== (organization.support_phone || "")) changes.support_phone = supportPhone || null;
+        if (primaryColor !== (organization.primary_color || "#0ea5e9")) changes.primary_color = primaryColor;
+        if (secondaryColor !== (organization.secondary_color || "#1e293b")) changes.secondary_color = secondaryColor;
+      }
+      const storage = supabase.storage.from("logos");
+      if (scope !== "message" && logoDirty) {
+        if (logoFile) {
+          const ext = logoFile.type === "image/png" ? "png" : "jpg";
+          const path = `${organizationId}/logo-${crypto.randomUUID()}.${ext}`;
+          const { error } = await storage.upload(path, await logoFile.arrayBuffer(), { upsert: false, contentType: logoFile.type });
+          if (error) throw new Error("Não foi possível enviar a logo.");
+          changes.logo_url = storage.getPublicUrl(path).data.publicUrl;
+          setLogoPreview(changes.logo_url);
+          setLogoFile(null);
+        } else changes.logo_url = logoPreview;
+      }
+      if (scope !== "logo" && messageDirty) {
+        let url = messageImagePreview;
+        if (messageImageFile) {
+          url = await uploadMessagePhoto(storage, organizationId, messageImageFile);
+          // A retry after a failed row update should reuse the verified upload.
+          setMessageImagePreview(url);
+          setMessageImageFile(null);
+        }
+        if (url?.startsWith("blob:")) throw new Error("Escolha a foto novamente.");
+        changes.message_image_url = url;
+        changes.message_image_enabled = messageImageEnabled;
+      }
+      if (!Object.keys(changes).length) throw new Error("Nenhuma configuração foi alterada.");
+      const { data, error } = await supabase.from("organizations")
+        .update(changes).eq("id", organizationId).eq("updated_at", organization.updated_at)
+        .select("*").maybeSingle();
+      if (error) throw new Error("Não foi possível salvar. Confira a conexão e a permissão de edição da empresa.");
+      return verifyOrganization(data, organizationId, changes);
     },
-    onSuccess: () => {
-      setLogoFile(null);
-      queryClient.invalidateQueries({ queryKey: ["organization-membership"] });
-      toast({ title: "Configurações salvas com sucesso!" });
+    onSuccess: (saved, scope) => {
+      setOrganization(saved);
+      if (scope !== "logo") setPhotoError("");
+      void queryClient.invalidateQueries({ queryKey: ["organization-membership"] });
+      toast({ title: scope === "logo" ? "Logo atualizada" : scope === "message"
+        ? "Imagem das mensagens salva" : "Configurações salvas com sucesso!" });
     },
-    onError: (err: Error) => {
+    onError: (err: Error, scope) => {
+      if (scope !== "logo" && messageDirty) setPhotoError(err.message);
       toast({ title: "Erro ao salvar", description: err.message, variant: "destructive" });
     },
   });
-
-  if (isLoading) {
-    return (
-      <AppLayout>
-        <div className="flex items-center justify-center py-20">
-          <div className="h-8 w-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-        </div>
-      </AppLayout>
-    );
-  }
+  const busy = saveMutation.isPending || preparing;
 
   return (
     <AppLayout>
@@ -301,17 +266,17 @@ export default function Settings() {
                   accept="image/png,image/jpeg"
                   className="hidden"
                   onChange={handleLogoChange}
-                  disabled={saveLogoMutation.isPending}
+                  disabled={busy}
                 />
-                <Button type="button" size="sm" onClick={() => saveLogoMutation.mutate()}
-                  disabled={saveLogoMutation.isPending || saveMutation.isPending || (!logoFile && logoPreview === (organization?.logo_url || null))}>
-                  <Save className="h-4 w-4 mr-2" /> {saveLogoMutation.isPending ? "Salvando..." : "Salvar logo"}
+                <Button type="button" size="sm" onClick={() => saveMutation.mutate("logo")}
+                  disabled={busy || !logoDirty}>
+                  <Save className="h-4 w-4 mr-2" /> {saveMutation.isPending ? "Salvando..." : "Salvar logo"}
                 </Button>
                 {logoPreview && (
                   <button
                     type="button"
                     onClick={removeLogo}
-                    disabled={saveLogoMutation.isPending}
+                    disabled={busy}
                     className="inline-flex items-center gap-1 text-xs text-destructive hover:underline"
                   >
                     <X className="h-3 w-3" /> Remover
@@ -322,31 +287,50 @@ export default function Settings() {
           </CardContent>
         </Card>
 
-        <Card className="border-0 shadow-sm">
+        <Card id="imagem-whatsapp" className="border-0 shadow-sm scroll-mt-20">
           <CardHeader>
             <CardTitle className="text-base flex items-center gap-2"><Upload className="h-4 w-4 text-primary" /> Imagem das mensagens do WhatsApp</CardTitle>
-            <CardDescription>Escolha uma imagem para cobranças e notificações, sem alterar a logo da empresa. PNG ou JPG, máximo 2 MB. Salvar não envia mensagens.</CardDescription>
+            <CardDescription>Escolha uma foto para cobranças e avisos. A logo da empresa fica separada. Salvar não envia mensagens.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={messageImageEnabled} disabled={saveMessageImageMutation.isPending}
+              <input type="checkbox" checked={messageImageEnabled} disabled={busy}
                 onChange={e => setMessageImageEnabled(e.target.checked)} /> Enviar imagem junto das mensagens
             </label>
-            <div className="flex items-center gap-6">
-              <div className="h-20 w-20 rounded-xl border flex items-center justify-center overflow-hidden shrink-0">
-                {(messageImagePreview || logoPreview) ? <img src={messageImagePreview || logoPreview || ""} alt="Imagem das mensagens" className="h-full w-full object-contain" /> : <Upload className="h-8 w-8 text-muted-foreground" />}
+            <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+              <div className="h-32 w-full sm:w-40 rounded-xl border flex items-center justify-center overflow-hidden shrink-0">
+                {messageImagePreview || organization.logo_url
+                  ? <img src={messageImagePreview || organization.logo_url || ""} alt={messageImagePreview ? "Foto do WhatsApp" : "Logo da empresa"} className="h-full w-full object-contain" />
+                  : <Upload className="h-8 w-8 text-muted-foreground" />}
               </div>
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="messageImageUpload" className="cursor-pointer text-sm font-medium text-primary">Trocar imagem das mensagens</Label>
-                <input id="messageImageUpload" type="file" accept="image/png,image/jpeg" className="hidden"
-                  disabled={saveMessageImageMutation.isPending} onChange={handleMessageImageChange} />
-                <Button type="button" size="sm" disabled={saveMessageImageMutation.isPending}
-                  onClick={() => saveMessageImageMutation.mutate()}>{saveMessageImageMutation.isPending ? "Salvando..." : "Salvar imagem das mensagens"}</Button>
-                {messageImagePreview && <button type="button" className="text-xs text-primary" disabled={saveMessageImageMutation.isPending}
-                  onClick={() => { setMessageImageFile(null); setMessageImagePreview(null); }}>Usar logo da empresa</button>}
+              <div className="flex flex-col gap-2 min-w-0">
+                <input id="messageImageUpload" aria-label="Foto para mensagens" ref={photoInput} type="file"
+                  accept="image/png,image/jpeg,image/webp,.jpg,.jpeg,.png,.webp" className="hidden" disabled={busy}
+                  onChange={e => {
+                    const file = e.currentTarget.files?.[0];
+                    e.currentTarget.value = "";
+                    if (file) void chooseMessagePhoto(file);
+                  }} />
+                <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => photoInput.current?.click()}>
+                  {preparing ? "Preparando foto…" : "Escolher outra foto"}
+                </Button>
+                {!messageImagePreview && <Button type="button" variant="outline" size="sm" disabled={busy}
+                  onClick={() => void chooseMessagePhoto()}>Recuperar última foto</Button>}
+                <Button type="button" size="sm" disabled={busy || !messageDirty}
+                  onClick={() => saveMutation.mutate("message")}>
+                  {saveMutation.isPending ? "Salvando…" : "Salvar imagem do WhatsApp"}
+                </Button>
+                {messageImagePreview && <button type="button" className="text-xs text-primary py-2" disabled={busy}
+                  onClick={() => { setPhotoError(""); setMessageImageFile(null); setMessageImagePreview(null); }}>Usar logo da empresa</button>}
               </div>
             </div>
-            <p className="text-xs text-muted-foreground">{!messageImageEnabled ? "Envio somente por texto após salvar." : messageImagePreview ? "Imagem própria para as mensagens." : "As mensagens usarão a logo da empresa."}</p>
+            <div aria-live="polite" className="space-y-1 text-sm">
+              <p>{!messageImageEnabled ? "Envio somente por texto." : messageImagePreview ? "Foto própria do WhatsApp." :
+                organization.logo_url ? "As mensagens usam a logo da empresa." : "Nenhuma imagem selecionada."}</p>
+              {messageDirty && <p className="font-medium">Alteração pendente. Confira a prévia e salve.</p>}
+              {photoError && <p role="alert" className="text-destructive">{photoError}</p>}
+            </div>
+            <p className="text-xs text-muted-foreground">JPG, PNG ou WebP de até 25 MB. A foto é ajustada para até 2 MB e fica disponível por link público. Evite fotos com dados pessoais.</p>
           </CardContent>
         </Card>
 
@@ -425,8 +409,8 @@ export default function Settings() {
         {/* Salvar */}
         <div className="flex justify-end pb-6">
           <Button
-            onClick={() => saveMutation.mutate()}
-            disabled={saveMutation.isPending}
+            onClick={() => saveMutation.mutate("all")}
+            disabled={busy}
             className="gradient-primary text-primary-foreground"
           >
             <Save className="h-4 w-4 mr-2" />

@@ -823,6 +823,8 @@ export type Database = {
           created_at: string
           id: string
           logo_url: string | null
+          message_image_enabled: boolean
+          message_image_url: string | null
           name: string
           niche: string
           primary_color: string | null
@@ -838,6 +840,8 @@ export type Database = {
           created_at?: string
           id?: string
           logo_url?: string | null
+          message_image_enabled?: boolean
+          message_image_url?: string | null
           name: string
           niche?: string
           primary_color?: string | null
@@ -853,6 +857,8 @@ export type Database = {
           created_at?: string
           id?: string
           logo_url?: string | null
+          message_image_enabled?: boolean
+          message_image_url?: string | null
           name?: string
           niche?: string
           primary_color?: string | null
@@ -1781,6 +1787,10 @@ export type Database = {
       }
     }
     Functions: {
+      save_client_edit: {
+        Args: { p_org: string; p_client: string; p_version: string; p_patch: Json; p_invoice: Json }
+        Returns: Json
+      }
       audit_recurrence_integrity: {
         Args: { p_organization_id?: string }
         Returns: Json
