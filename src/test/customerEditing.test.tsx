@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import Clients from "@/pages/Clients";
 import Settings from "@/pages/Settings";
-import { invoiceChanges } from "@/lib/clientEdit";
+import { invoiceChanges, nextBillingDraft } from "@/lib/clientEdit";
 import * as photos from "@/lib/messageImage";
 import { readMessagePhoto, uploadMessagePhoto, verifyOrganization } from "@/lib/messageImage";
 
@@ -29,6 +29,8 @@ const bytes = new Uint8Array([255,216,255,0]).buffer;
 const update = vi.fn();
 const eq = vi.fn();
 let client = { ...initial };
+let openInvoice: typeof invoice | null = invoice;
+const savedPlan = { id: "silver", name: "Prata", price: 38 };
 function wrapper(children: React.ReactNode) {
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return <QueryClientProvider client={cache}>
@@ -37,6 +39,7 @@ function wrapper(children: React.ReactNode) {
 }
 beforeEach(() => {
   vi.clearAllMocks();
+  openInvoice = invoice;
   client = { ...initial };
   bucket.getPublicUrl.mockImplementation((path: string) => ({ data: { publicUrl: "https://example.invalid/storage/v1/object/public/logos/" + path } }));
   bucket.download.mockResolvedValue({ data: { size: 4, arrayBuffer: async () => bytes } });
@@ -48,14 +51,16 @@ beforeEach(() => {
       select: () => q, order: () => q, limit: () => q, is: () => q,
       eq: (...args: unknown[]) => { eq(...args); return q; },
       update: (value: object) => { update(value); patch = value; return q; },
-      maybeSingle: async () => ({ data: table === "invoices" ? invoice : table === "organizations" ? { ...org, ...patch } : null }),
-      then: (done: (v: unknown) => void) => done({ data: table === "clients" ? [client] : [] }),
+      maybeSingle: async () => ({ data: table === "invoices" ? openInvoice : table === "organizations" ? { ...org, ...patch } : null }),
+      then: (done: (v: unknown) => void) => done({ data: table === "clients" ? [client] : table === "plans" ? [savedPlan] : [] }),
     };
     return q;
   });
   rpc.mockImplementation(async (name, args) => {
     if (name === "has_role") return { data: false };
-    client = { ...client, ...args.p_patch };
+    const bill = args.p_invoice;
+    client = { ...client, ...args.p_patch, ...(bill.target === "client" ?
+      { next_due_date: bill.due_date, next_plan_id: bill.plan_id } : {}) };
     return { data: client };
   });
 });
@@ -88,6 +93,42 @@ describe("customer editor", () => {
     })));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
+  it("edits and reopens plan and date without a bill, with no charge or message", async () => {
+    openInvoice = null;
+    const view = render(wrapper(<Clients />));
+    await screen.findByText(/Sem fatura em aberto/);
+    const plan = screen.getByLabelText("Plano");
+    const date = screen.getByLabelText("Próximo Vencimento");
+    expect(plan).toBeEnabled();
+    expect(date).toBeEnabled();
+    fireEvent.change(plan, { target: { value: "silver" } });
+    fireEvent.change(date, { target: { value: "2030-05-10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Salvar" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(rpc).toHaveBeenCalledWith("save_client_edit", expect.objectContaining({
+      p_patch: {}, p_invoice: { target: "client", plan_id: "silver", due_date: "2030-05-10", price: 38 },
+    }));
+    expect(update).not.toHaveBeenCalled();
+    view.unmount();
+    render(wrapper(<Clients />));
+    await screen.findByText(/Sem fatura em aberto/);
+    expect(screen.getByLabelText("Plano")).toHaveValue("silver");
+    expect(screen.getByLabelText("Próximo Vencimento")).toHaveValue("2030-05-10");
+  });
+  it("allows editing a single field and clearing a saved draft without changing another field", () => {
+    const client = { next_plan_id: "silver", next_due_date: "2030-02-25" };
+    expect(invoiceChanges(null, "2030-03-10", undefined, [], client)).toEqual({
+      target: "client", plan_id: "silver", due_date: "2030-03-10",
+    });
+    expect(invoiceChanges(null, undefined, "", [], client)).toMatchObject({ plan_id: null, due_date: client.next_due_date });
+    expect(invoiceChanges(null, "", undefined, [], client)).toMatchObject({ plan_id: "silver", due_date: null });
+    expect(invoiceChanges(null, undefined, undefined, [], client)).toEqual({});
+    expect(() => invoiceChanges(undefined, "2030-02-11", undefined, [])).toThrow();
+    expect(() => nextBillingDraft(client, [])).toThrow();
+    expect(nextBillingDraft(client, [savedPlan])).toMatchObject({
+      amount: 38, plan_id: "silver", due_date: "2030-02-25",
+    });
+  });
   it("keeps the draft open when no row was updated", async () => {
     rpc.mockImplementation(async name => ({ data: name === "has_role" ? false : null }));
     render(wrapper(<Clients />));
@@ -98,11 +139,12 @@ describe("customer editor", () => {
     expect(screen.getByDisplayValue("Nome pendente")).toBeVisible();
   });
   it("never clears an unedited plan or invents an invoice", () => {
-    expect(invoiceChanges(null, "", undefined, [])).toEqual({});
-    expect(invoiceChanges(invoice, "", undefined, [])).toEqual({});
+    expect(invoiceChanges(null, undefined, undefined, [])).toEqual({});
+    expect(() => invoiceChanges(invoice, "", undefined, [])).toThrow("Informe o vencimento");
+    expect(invoiceChanges(invoice, undefined, undefined, [])).toEqual({});
     expect(invoiceChanges(invoice, "2030-03-01", undefined, [])).toEqual({ id: "bill", updated_at: invoice.updated_at, due_date: "2030-03-01" });
-    expect(invoiceChanges(invoice, "", "", [])).toMatchObject({ plan_id: null });
-    expect(invoiceChanges(invoice, "", "new", [{ id: "new", price: 20 }])).toMatchObject({ plan_id: "new", price: 20 });
+    expect(invoiceChanges(invoice, undefined, "", [])).toMatchObject({ plan_id: null });
+    expect(invoiceChanges(invoice, undefined, "new", [{ id: "new", price: 20 }])).toMatchObject({ plan_id: "new", price: 20 });
   });
 });
 

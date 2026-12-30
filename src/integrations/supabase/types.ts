@@ -535,6 +535,8 @@ export type Database = {
           email: string | null
           id: string
           name: string
+          next_due_date: string | null
+          next_plan_id: string | null
           organization_id: string | null
           phone: string | null
           status: string
@@ -553,6 +555,8 @@ export type Database = {
           email?: string | null
           id?: string
           name: string
+          next_due_date?: string | null
+          next_plan_id?: string | null
           organization_id?: string | null
           phone?: string | null
           status?: string
@@ -571,6 +575,8 @@ export type Database = {
           email?: string | null
           id?: string
           name?: string
+          next_due_date?: string | null
+          next_plan_id?: string | null
           organization_id?: string | null
           phone?: string | null
           status?: string
@@ -578,6 +584,13 @@ export type Database = {
           updated_at?: string
         }
         Relationships: [
+          {
+            foreignKeyName: "clients_next_plan_fkey"
+            columns: ["organization_id", "next_plan_id"]
+            isOneToOne: false
+            referencedRelation: "plans"
+            referencedColumns: ["organization_id", "id"]
+          },
           {
             foreignKeyName: "clients_organization_id_fkey"
             columns: ["organization_id"]

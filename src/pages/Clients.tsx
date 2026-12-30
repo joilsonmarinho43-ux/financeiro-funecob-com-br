@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { clientChanges, invoiceChanges, confirmedClient } from "@/lib/clientEdit";
+import { clientChanges, invoiceChanges, confirmedClient, nextBillingDraft } from "@/lib/clientEdit";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { Tables, TablesInsert } from "@/integrations/supabase/types";
@@ -30,7 +30,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Calendar } from "@/components/ui/calendar";
 import { cn } from "@/lib/utils";
 import { ptBR } from "date-fns/locale";
-import { formatCurrency } from "@/lib/format";
+import { formatCurrency, parseDateLocal } from "@/lib/format";
 import { auditLog } from "@/lib/auditLog";
 import { StickyFilterBar } from "@/components/ui/sticky-filter-bar";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -105,6 +105,7 @@ export default function Clients() {
   const navigate = useNavigate();
   const [editSession, setEditSession] = useState(0);
   const [planChoice, setPlanChoice] = useState<string>();
+  const [dueChoice, setDueChoice] = useState<string>();
   const cepRequest = useRef(0);
   const [form, setForm] = useState(emptyForm);
   const [msgDialog, setMsgDialog] = useState<{ phone: string; name: string } | null>(null);
@@ -195,9 +196,26 @@ export default function Clients() {
     return parts.join(" — ");
   };
 
+  // Show the saved details for review before creating a charge. No billing on edit.
+  const openSavedDraft = (client: Client) => {
+    try {
+      const draft = nextBillingDraft(client, plans);
+      if (!draft) return false;
+      setInvForm({
+        description: draft.description,
+        amount: draft.amount === null ? "" : String(draft.amount),
+        due_date: draft.due_date ? parseDateLocal(draft.due_date) : undefined,
+      });
+      setInvoiceDialog(client);
+    } catch (error) {
+      toast({ title: "Confira o plano", description: (error as Error).message, variant: "destructive" });
+    }
+    return true;
+  };
+
   const quickGenerateInvoice = async (client: Client) => {
     if (!organizationId) return;
-    if (quickGenState[client.id]) return;
+    if (quickGenState[client.id] || openSavedDraft(client)) return;
     setQuickGenState((s) => ({ ...s, [client.id]: "loading" }));
     try {
       // Pega última fatura do cliente para herdar dia/valor/plano
@@ -318,7 +336,7 @@ export default function Clients() {
     enabled: !!organizationId,
   });
 
-  const { data: plans = [] } = useQuery({
+  const { data: plans = [], isError: plansError, isLoading: plansLoading, refetch: retryPlans } = useQuery({
     queryKey: ["plans", organizationId],
     queryFn: async () => {
       if (!organizationId) return [];
@@ -378,6 +396,9 @@ export default function Clients() {
     refetchOnReconnect: false,
   });
 
+  const billingUnavailable = invoiceLoading || invoiceError || editNextInvoice === undefined;
+  const currentPlanId = editNextInvoice ? editNextInvoice.plan_id : editingClient?.next_plan_id;
+  const currentDue = editNextInvoice ? editNextInvoice.due_date : editingClient?.next_due_date;
   const selectedPlan = plans.find((p) => p.id === form.plan_id);
   const invoiceAmount = form.custom_value
     ? parseFloat(form.custom_value)
@@ -398,7 +419,7 @@ export default function Clients() {
       if (editingClient) {
         const patch = clientChanges(editingClient, { ...form, address: finalAddress || "" },
           isAdmin ? collectorId : undefined);
-        const bill = invoiceChanges(editNextInvoice, form.due_date_full, planChoice, plans);
+        const bill = invoiceChanges(editNextInvoice, dueChoice, planChoice, plans, editingClient);
         if (!Object.keys(patch).length && !Object.keys(bill).length) {
           throw new Error("Nenhuma informação foi alterada.");
         }
@@ -412,7 +433,7 @@ export default function Clients() {
           if (error.code === "P0001") throw new Error(error.message);
           throw new Error("Não foi possível confirmar o cadastro. Confira a conexão e tente novamente.");
         }
-        const saved = confirmedClient(data, editingClient, patch);
+        const saved = confirmedClient(data, editingClient, patch, bill);
         await queryClient.cancelQueries({ queryKey: ["clients", organizationId] });
         queryClient.setQueryData<Client[]>(["clients", organizationId], rows =>
           rows?.map(row => row.id === saved.id ? saved : row));
@@ -595,7 +616,11 @@ export default function Clients() {
           void queryClient.invalidateQueries({ queryKey: [key] });
         }
       }
-      toast({ title: editingClient ? "Cliente atualizado!" : "Cliente cadastrado com faturas geradas!" });
+      toast({
+        title: editingClient ? "Cliente atualizado!" : "Cliente cadastrado com faturas geradas!",
+        description: editingClient && editNextInvoice === null && (planChoice !== undefined || dueChoice !== undefined)
+          ? "Dados salvos no cadastro. Nenhuma cobrança foi gerada." : undefined,
+      });
       closeDialog();
     },
     onError: (err: Error) => {
@@ -692,6 +717,7 @@ export default function Clients() {
     setCepLoading(false);
     setEditSession(n => n + 1);
     setPlanChoice(undefined);
+    setDueChoice(undefined);
     setEditingClient(client);
     setForm({
       ...emptyForm,
@@ -915,35 +941,38 @@ export default function Clients() {
                       {/* Only an explicit user change may unlink a plan. Keep the current
                           value while options load, including archived plans. */}
                       <select id="edit-plan" className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-50"
-                        disabled={!editNextInvoice || invoiceError}
-                        value={planChoice ?? editNextInvoice?.plan_id ?? ""}
+                        disabled={billingUnavailable || plansLoading || plansError}
+                        value={planChoice ?? currentPlanId ?? ""}
                         onChange={event => setPlanChoice(event.currentTarget.value)}
                       >
                         <option value="">Sem plano</option>
-                        {editNextInvoice?.plan_id && !plans.some(p => p.id === editNextInvoice.plan_id) && (
-                          <option value={editNextInvoice.plan_id}>Plano atual — {formatCurrency(Number(editNextInvoice.amount))}</option>
+                        {currentPlanId && !plans.some(p => p.id === currentPlanId) && (
+                          <option value={currentPlanId}>Plano atual{editNextInvoice ? " — " + formatCurrency(Number(editNextInvoice.amount)) : " (indisponível)"}</option>
                         )}
                         {plans.map(p => <option key={p.id} value={p.id}>{p.name} — {formatCurrency(Number(p.price))}</option>)}
                       </select>
                       <p className="text-xs text-muted-foreground">
                         {invoiceLoading ? "Buscando próxima fatura…" : invoiceError ? "Falha ao consultar a fatura." :
-                          !editNextInvoice ? "Sem fatura em aberto. Você pode editar os dados do cliente." :
+                          !editNextInvoice ? "Sem fatura em aberto. O plano e a data ficam salvos no cadastro para a próxima fatura. Salvar não gera cobrança." :
                           "A troca de plano altera o valor apenas da próxima fatura em aberto. Remover o plano mantém o valor."}
                       </p>
                     </div>
                   )}
+                  {editingClient && plansError && <Button type="button" variant="outline" onClick={() => retryPlans()}>Carregar planos novamente</Button>}
                   {editingClient && invoiceError && <Button type="button" variant="outline" onClick={() => retryInvoice()}>Consultar fatura de novo</Button>}
                   {/* Due date - visible when editing */}
                   {editingClient && (
                     <div className="space-y-2">
-                      <Label>Próximo Vencimento</Label>
+                      <Label htmlFor="edit-due">Próximo Vencimento</Label>
                       <Input
+                        id="edit-due"
                         type="date"
-                        disabled={!editNextInvoice || invoiceError}
-                        value={form.due_date_full || editNextInvoice?.due_date || ""}
-                        onChange={(e) => setForm({ ...form, due_date_full: e.target.value })}
+                        disabled={billingUnavailable}
+                        required={!!editNextInvoice}
+                        value={dueChoice ?? currentDue ?? ""}
+                        onChange={(e) => setDueChoice(e.target.value)}
                       />
-                      {editNextInvoice && !form.due_date_full && (
+                      {editNextInvoice && dueChoice === undefined && (
                         <p className="text-xs text-muted-foreground">
                           Vencimento atual: {format(new Date(editNextInvoice.due_date + "T12:00:00"), "dd/MM/yyyy")} — {editNextInvoice.status}
                         </p>
@@ -1185,8 +1214,8 @@ export default function Clients() {
                               "tap",
                               quickGenState[client.id] === "success" ? "text-success" : "text-warning"
                             )}
-                            aria-label="Gerar mensalidade do mês"
-                            title="Gerar mensalidade do mês"
+                            aria-label={client.next_due_date || client.next_plan_id ? "Conferir próxima fatura" : "Gerar mensalidade do mês"}
+                            title={client.next_due_date || client.next_plan_id ? "Conferir próxima fatura" : "Gerar mensalidade do mês"}
                             disabled={!!quickGenState[client.id]}
                             onClick={() => quickGenerateInvoice(client)}
                           >
@@ -1260,8 +1289,8 @@ export default function Clients() {
                                   "h-9 w-9",
                                   quickGenState[client.id] === "success" ? "text-success" : "text-warning"
                                 )}
-                                title="Gerar mensalidade do mês (1 clique)"
-                                aria-label="Gerar mensalidade do mês"
+                                title={client.next_due_date || client.next_plan_id ? "Conferir próxima fatura" : "Gerar mensalidade do mês (1 clique)"}
+                                aria-label={client.next_due_date || client.next_plan_id ? "Conferir próxima fatura" : "Gerar mensalidade do mês"}
                                 disabled={!!quickGenState[client.id]}
                                 onClick={() => quickGenerateInvoice(client)}
                               >
@@ -1287,6 +1316,7 @@ export default function Clients() {
                               )}
                               <PortalLinkButton clientId={client.id} organizationId={organizationId} />
                               <Button variant="ghost" size="icon" className="h-9 w-9" title="Gerar fatura" onClick={async () => {
+                                if (openSavedDraft(client)) return;
                                 setInvoiceDialog(client);
                                 setInvForm({ description: "Mensalidade", amount: "", due_date: new Date() });
                                 const { data: lastInv } = await supabase
@@ -1386,6 +1416,8 @@ export default function Clients() {
                 <div><span className="text-muted-foreground">Status:</span> <Badge className={statusColor(detailDialog.status)}>{detailDialog.status}</Badge></div>
                 <div><span className="text-muted-foreground">Endereço:</span> <span className="font-medium">{detailDialog.address || "—"}</span></div>
                 <div><span className="text-muted-foreground">Código:</span> <span className="font-mono font-medium">{(detailDialog as any).client_code || "—"}</span></div>
+                {detailDialog.next_plan_id && <div>Plano salvo: <strong>{plans.find(p => p.id === detailDialog.next_plan_id)?.name || "Indisponível"}</strong></div>}
+                {detailDialog.next_due_date && <div>Próximo vencimento: <strong>{format(parseDateLocal(detailDialog.next_due_date), "dd/MM/yyyy")}</strong></div>}
                 <div><span className="text-muted-foreground">Cadastro:</span> <span className="font-medium">{format(new Date(detailDialog.created_at), "dd/MM/yyyy")}</span></div>
                 <div><span className="text-muted-foreground">Atualização:</span> <span className="font-medium">{format(new Date(detailDialog.updated_at), "dd/MM/yyyy")}</span></div>
               </div>
@@ -1567,6 +1599,7 @@ export default function Clients() {
                     const { error } = await supabase.from("invoices").insert({
                       organization_id: organizationId,
                       client_id: invoiceDialog.id,
+                      plan_id: invoiceDialog.next_plan_id || null,
                       description: invForm.description || "Mensalidade",
                       amount: amountNum,
                       due_date: format(invForm.due_date, "yyyy-MM-dd"),
@@ -1575,7 +1608,9 @@ export default function Clients() {
                     if (error) throw error;
                     await auditLog({ action: "invoice_created", organizationId, details: { client_id: invoiceDialog.id, amount: amountNum } });
                     toast({ title: "Fatura criada com sucesso" });
-                    queryClient.invalidateQueries({ queryKey: ["invoices"] });
+                    for (const key of ["invoices", "clients", "clients-min", "customer-general", "customer-panel", "client-invoices", "edit-next-invoice"]) {
+                      void queryClient.invalidateQueries({ queryKey: [key] });
+                    }
                     setInvoiceDialog(null);
                   } catch (e: any) {
                     toast({ title: "Erro ao criar fatura", description: e.message, variant: "destructive" });
