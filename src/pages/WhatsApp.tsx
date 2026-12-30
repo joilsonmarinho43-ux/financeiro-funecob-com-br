@@ -349,19 +349,22 @@ function QueueTab({ organizationId }: { organizationId: string }) {
   };
 
   const resetStuck = async () => {
-    if (!window.confirm("Resetar mensagens travadas em 'Enviando' há mais de 5 minutos para 'retry'?")) return;
+    if (!window.confirm("Liberar apenas mensagens paradas há mais de 5 minutos cujo envio ainda não começou?")) return;
     setResetting(true);
     try {
       const cutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
       const { data, error } = await supabase
         .from("whatsapp_queue")
-        .update({ status: "retry", error_message: "Reset manual: travado em sending" } as any)
+        .update({ status: "retry", claimed_at: null })
         .eq("organization_id", organizationId)
         .eq("status", "sending")
-        .lt("updated_at", cutoff)
+        .lt("claimed_at", cutoff)
+        .is("dispatch_started_at", null)
+        .is("provider_message_id", null)
+        .is("sent_at", null)
         .select("id");
       if (error) throw error;
-      toast({ title: `${data?.length || 0} mensagem(ns) resetada(s) para retry` });
+      toast({ title: `${data?.length || 0} mensagem(ns) liberada(s) para a fila` });
       invalidateAll();
     } catch (err: any) {
       toast({ title: "Erro ao resetar", description: err.message, variant: "destructive" });
@@ -493,10 +496,10 @@ function QueueTab({ organizationId }: { organizationId: string }) {
           className="h-8 text-xs ml-auto"
           onClick={resetStuck}
           disabled={resetting || stats.sending === 0}
-          title="Reseta mensagens travadas em 'Enviando' há mais de 5 minutos"
+          title="Libera somente reservas antigas sem envio iniciado"
         >
           {resetting ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <RefreshCw className="h-3 w-3 mr-1" />}
-          Resetar travados
+          Liberar envios não iniciados
         </Button>
       </div>
 
@@ -529,7 +532,7 @@ function QueueTab({ organizationId }: { organizationId: string }) {
                     <TableCell>{statusBadge(q.status)}</TableCell>
                     <TableCell className="text-sm">{q.scheduled_for ? format(parseISO(q.scheduled_for), "dd/MM HH:mm") : "—"}</TableCell>
                     <TableCell className="text-sm">{q.sent_at ? format(parseISO(q.sent_at), "dd/MM HH:mm") : "—"}</TableCell>
-                    <TableCell className="text-xs text-destructive max-w-[150px] truncate">{q.error_message || "—"}</TableCell>
+                    <TableCell className="text-xs text-destructive max-w-[220px] break-words">{q.error_message || "—"}</TableCell>
                   </TableRow>
                 ))}
 
@@ -811,7 +814,7 @@ function PairTab({ organizationId }: { organizationId: string }) {
   const [qrBase64, setQrBase64] = useState<string | null>(null);
   const [qrLoading, setQrLoading] = useState(false);
   const [countdown, setCountdown] = useState(30);
-  const intervalRef = useRef<any>(null);
+  const recoveringRef = useRef(false);
 
   const { data: instances = [], isLoading } = useQuery({
     queryKey: ["whatsapp-instances", organizationId],
@@ -821,7 +824,8 @@ function PairTab({ organizationId }: { organizationId: string }) {
       return data;
     },
     enabled: !!organizationId,
-    staleTime: 30000,
+    staleTime: 15000,
+    refetchInterval: 30000,
   });
 
   const fetchQr = useCallback(async (instanceId: string) => {
@@ -840,18 +844,6 @@ function PairTab({ organizationId }: { organizationId: string }) {
         body: JSON.stringify({ action: "get_qr", instance_id: instanceId }),
       });
       const result = await res.json();
-      console.log("[whatsapp] get_qr response", {
-        http_status: res.status,
-        ok: res.ok,
-        has_qr: !!result?.qr_code,
-        qr_prefix: typeof result?.qr_code === "string" ? result.qr_code.slice(0, 30) : null,
-        qr_length: typeof result?.qr_code === "string" ? result.qr_code.length : 0,
-        status: result?.status,
-        provider_status: result?.provider_status,
-        provider_shape: result?.provider_shape,
-        diagnostic: result?.diagnostic,
-        error: result?.error,
-      });
       if (!res.ok) throw new Error(result.error || "Erro ao obter QR Code");
 
       if (result.qr_code) {
@@ -872,20 +864,46 @@ function PairTab({ organizationId }: { organizationId: string }) {
   }, [queryClient, toast]);
 
   useEffect(() => {
-    if (!qrDialogOpen || !selectedInstance) return;
+    if (!qrDialogOpen || !selectedInstance || !qrBase64 || qrLoading) return;
+    const started = Date.now();
+    let active = true;
+    let checking = false;
     setCountdown(30);
-    if (intervalRef.current) clearInterval(intervalRef.current);
-    intervalRef.current = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          fetchQr(selectedInstance.id);
-          return 30;
+    const verify = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session || !active) return;
+        const res = await fetch(functionUrl("whatsapp-manager"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+            apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+          },
+          body: JSON.stringify({ action: "check_status", instance_id: selectedInstance.id }),
+        });
+        if (res.ok && (await res.json()).status === "connected" && active) {
+          setQrDialogOpen(false);
+          setQrBase64(null);
+          queryClient.invalidateQueries({ queryKey: ["whatsapp-instances"] });
+          toast({ title: "WhatsApp conectado" });
         }
-        return prev - 1;
-      });
+      } catch {
+        // Mantém o vínculo se houver uma falha temporária ao consultar.
+      } finally {
+        checking = false;
+      }
+    };
+    const timer = setInterval(() => {
+      const remaining = Math.max(0, 30 - Math.floor((Date.now() - started) / 1000));
+      setCountdown(remaining);
+      if (remaining % 5 === 0) void verify();
+      if (!remaining) clearInterval(timer);
     }, 1000);
-    return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
-  }, [qrDialogOpen, selectedInstance, fetchQr]);
+    return () => { active = false; clearInterval(timer); };
+  }, [qrDialogOpen, selectedInstance, qrBase64, qrLoading, queryClient, toast]);
 
   const handleConnect = (inst: any) => {
     setSelectedInstance(inst);
@@ -913,8 +931,10 @@ function PairTab({ organizationId }: { organizationId: string }) {
       });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error || "Erro ao verificar status");
-      const newStatus = result.status === "connected" ? "connected" : result.status === "pairing" ? "pairing" : "disconnected";
-      await supabase.from("whatsapp_instances").update({ status: newStatus }).eq("id", inst.id);
+      const newStatus = result.status;
+      if (!["connected", "pairing", "disconnected"].includes(newStatus)) {
+        throw new Error("A conexão ainda não foi confirmada.");
+      }
       queryClient.invalidateQueries({ queryKey: ["whatsapp-instances"] });
       toast({ title: `Status: ${newStatus === "connected" ? "Conectado" : newStatus === "pairing" ? "Pareando" : "Desconectado"}` });
     } catch (err) {
@@ -923,28 +943,7 @@ function PairTab({ organizationId }: { organizationId: string }) {
   };
 
   const handleDisconnect = async (inst: any) => {
-    try {
-      const url = functionUrl("whatsapp-manager");
-      const { data: { session } } = await supabase.auth.getSession();
-      await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session?.access_token || ""}`,
-          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-        },
-        body: JSON.stringify({ action: "disconnect", instance_id: inst.id }),
-      });
-      await supabase.from("whatsapp_instances").update({ status: "disconnected" }).eq("id", inst.id);
-      queryClient.invalidateQueries({ queryKey: ["whatsapp-instances"] });
-      toast({ title: "Instância desconectada" });
-    } catch (err) {
-      toast({ title: "Erro ao desconectar", variant: "destructive" });
-    }
-  };
-
-  const handleResetSession = async (inst: any) => {
-    if (!window.confirm(`Resetar a sessão travada da instância "${inst.name}" e tentar gerar um novo QR Code?`)) return;
+    if (!window.confirm(`Desconectar "${inst.name}" do WhatsApp? Um novo QR pode ser necessário. Para tentar recuperar a conexão, use Reconectar.`)) return;
     try {
       const url = functionUrl("whatsapp-manager");
       const { data: { session } } = await supabase.auth.getSession();
@@ -955,26 +954,42 @@ function PairTab({ organizationId }: { organizationId: string }) {
           Authorization: `Bearer ${session?.access_token || ""}`,
           apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
         },
-        body: JSON.stringify({ action: "reset_session", instance_id: inst.id }),
+        body: JSON.stringify({ action: "disconnect", instance_id: inst.id }),
+      });
+      if (!res.ok || !(await res.json()).success) throw new Error("A desconexão não foi confirmada.");
+      queryClient.invalidateQueries({ queryKey: ["whatsapp-instances"] });
+      toast({ title: "Instância desconectada" });
+    } catch (err) {
+      toast({ title: "Erro ao desconectar", variant: "destructive" });
+    }
+  };
+
+  const handleReconnect = async (inst: any) => {
+    if (recoveringRef.current) return;
+    if (!window.confirm(`Tentar reconectar "${inst.name}" sem excluir o vínculo com o WhatsApp?`)) return;
+    recoveringRef.current = true;
+    try {
+      const url = functionUrl("whatsapp-manager");
+      const { data: { session } } = await supabase.auth.getSession();
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session?.access_token || ""}`,
+          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+        },
+        body: JSON.stringify({ action: "restart_connection", instance_id: inst.id }),
       });
       const result = await res.json();
-      if (!res.ok) throw new Error(result.error || "Erro ao resetar sessão");
-
-      queryClient.invalidateQueries({ queryKey: ["whatsapp-instances"] });
-      if (result.qr_code) {
-        setSelectedInstance(inst);
-        setQrBase64(result.qr_code);
-        setQrDialogOpen(true);
-        toast({ title: "Sessão resetada. Escaneie o novo QR Code." });
-      } else {
-        toast({
-          title: "Sessão ainda travada na Evolution API",
-          description: "A API reiniciou, mas não retornou QR Code. Reinicie a instância/servidor Evolution e tente conectar novamente.",
-          variant: "destructive",
-        });
+      if (!res.ok || result.status !== "connected") {
+        throw new Error(result.error || "Consulte Status em instantes.");
       }
+      toast({ title: "WhatsApp conectado" });
     } catch (err) {
-      toast({ title: "Erro ao resetar sessão", description: (err as Error).message, variant: "destructive" });
+      toast({ title: "Conexão ainda não confirmada", description: (err as Error).message, variant: "destructive" });
+    } finally {
+      recoveringRef.current = false;
+      queryClient.invalidateQueries({ queryKey: ["whatsapp-instances"] });
     }
   };
 
@@ -1082,6 +1097,7 @@ function PairTab({ organizationId }: { organizationId: string }) {
                   </div>
                   {statusBadge(inst.status)}
                 </div>
+                {inst.recovery_after && <p className="text-xs text-warning">Tentando recuperar a conexão. Aguarde antes de ler outro QR.</p>}
                 {inst.phone && <p className="text-sm text-muted-foreground font-mono">{inst.phone}</p>}
                 {inst.api_url ? (
                   <div className="flex items-center gap-1.5 text-xs">
@@ -1101,6 +1117,9 @@ function PairTab({ organizationId }: { organizationId: string }) {
                   <Button variant="outline" size="sm" className="h-8" onClick={() => handleEdit(inst)}>
                     Editar
                   </Button>
+                  <Button variant="outline" size="sm" className="h-8" onClick={() => handleReconnect(inst)}>
+                    <RefreshCw className="h-3.5 w-3.5 mr-1" /> Reconectar
+                  </Button>
                   {inst.status === "connected" ? (
                     <Button variant="outline" size="sm" className="h-8" onClick={() => handleDisconnect(inst)}>
                       <WifiOff className="h-3.5 w-3.5 mr-1" /> Desconectar
@@ -1108,10 +1127,7 @@ function PairTab({ organizationId }: { organizationId: string }) {
                   ) : (
                     <>
                       <Button variant="outline" size="sm" className="h-8 text-success border-success/30 hover:bg-success/10" onClick={() => handleConnect(inst)}>
-                        <QrCode className="h-3.5 w-3.5 mr-1" /> Conectar
-                      </Button>
-                      <Button variant="outline" size="sm" className="h-8 text-warning border-warning/30 hover:bg-warning/10" onClick={() => handleResetSession(inst)}>
-                        <AlertTriangle className="h-3.5 w-3.5 mr-1" /> Resetar sessão
+                        <QrCode className="h-3.5 w-3.5 mr-1" /> Ver QR
                       </Button>
                     </>
                   )}
@@ -1230,9 +1246,9 @@ function PairTab({ organizationId }: { organizationId: string }) {
                   <div className="flex items-center justify-between text-xs text-muted-foreground">
                     <span className="flex items-center gap-1">
                       <Clock className="h-3 w-3" />
-                      Atualiza em <span className="font-mono font-medium text-foreground">{countdown}s</span>
+                      Validade estimada <span className="font-mono font-medium text-foreground">{countdown}s</span>
                     </span>
-                    <span className="text-[10px]">Verificando conexão...</span>
+                    <span className="text-[10px]">{countdown ? "Verificando conexão..." : "Consulte Status"}</span>
                   </div>
                   <Progress value={(countdown / 30) * 100} className="h-1.5" />
                 </div>
@@ -1240,7 +1256,7 @@ function PairTab({ organizationId }: { organizationId: string }) {
             ) : (
               <div className="h-52 w-52 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-muted-foreground/20 text-center p-4">
                 <AlertTriangle className="h-8 w-8 text-warning mb-2" />
-                <p className="text-xs text-muted-foreground">Não foi possível obter o QR Code. Toque em "Gerar Novo QR" — se persistir, use Resetar Sessão.</p>
+                <p className="text-xs text-muted-foreground">QR indisponível. Feche esta janela e consulte Status antes de tentar um novo pareamento.</p>
               </div>
             )}
             <p className="text-xs text-muted-foreground text-center">
@@ -1483,19 +1499,26 @@ function MonitorTab({ organizationId }: { organizationId: string }) {
       const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
       const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
 
-      const [sentToday, failedToday, queuePending, sentWeek, failedWeek, retryCount] = await Promise.all([
+      const [sentToday, failedToday, queuePending, sentWeek, failedWeek, retryCount, connected, sending] = await Promise.all([
         supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", organizationId).eq("status", "sent").gte("sent_at", todayStart),
         supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", organizationId).eq("status", "failed").gte("created_at", todayStart),
         supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", organizationId).in("status", ["queued", "sending", "retry"]),
         supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", organizationId).eq("status", "sent").gte("sent_at", weekAgo),
         supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", organizationId).eq("status", "failed").gte("created_at", weekAgo),
         supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", organizationId).eq("status", "retry"),
+        supabase.from("whatsapp_instances").select("id", { count: "exact", head: true }).eq("organization_id", organizationId).is("collector_id", null).eq("status", "connected"),
+        supabase.from("whatsapp_queue").select("id", { count: "exact", head: true }).eq("organization_id", organizationId).eq("status", "sending"),
       ]);
+      for (const result of [sentToday, failedToday, queuePending, sentWeek, failedWeek, retryCount, connected, sending]) {
+        if (result.error) throw result.error;
+      }
 
       const totalWeek = (sentWeek.count || 0) + (failedWeek.count || 0);
       const successRate = totalWeek > 0 ? Math.round(((sentWeek.count || 0) / totalWeek) * 100) : 100;
 
       return {
+        connected: (connected.count || 0) > 0,
+        sending: sending.count || 0,
         sentToday: sentToday.count || 0,
         failedToday: failedToday.count || 0,
         queuePending: queuePending.count || 0,
@@ -1509,15 +1532,15 @@ function MonitorTab({ organizationId }: { organizationId: string }) {
     refetchInterval: 30000,
   });
 
-  // Robot status inference
-  const robotStatus = !stats ? "loading" : stats.queuePending > 0 ? "active" : "idle";
+  const robotStatus = !stats ? "loading" : !stats.connected ? "offline" : stats.sending ? "active" : stats.queuePending ? "waiting" : "idle";
 
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-3 mb-2">
         <div className={`h-3 w-3 rounded-full ${robotStatus === "active" ? "bg-success animate-pulse" : robotStatus === "idle" ? "bg-muted-foreground" : "bg-warning animate-pulse"}`} />
         <span className="text-sm font-medium text-foreground">
-          Robô: {robotStatus === "active" ? "Ativo — processando fila" : robotStatus === "idle" ? "Ocioso — fila vazia" : "Carregando..."}
+          {robotStatus === "active" ? "Enviando mensagens" : robotStatus === "offline" ? "Aguardando conexão do WhatsApp" :
+            robotStatus === "waiting" ? "Mensagens na fila ou agendadas" : robotStatus === "idle" ? "Fila vazia" : isLoading ? "Carregando..." : "Monitor indisponível"}
         </span>
       </div>
 
