@@ -1,4 +1,4 @@
-import { normalizeDeliveryStatus } from "../_shared/deliveryStatus.ts";
+import { normalizeDeliveryStatus, deliveryMessageId, deliveryPredecessors } from "../_shared/deliveryStatus.ts";
 // WhatsApp Webhook → PIX OCR Auto-Settlement
 // Receives Evolution API events (messages.upsert) and forwards PIX receipts
 // to pix-ocr-settlement. Decoupled — never touches existing billing logic.
@@ -402,15 +402,6 @@ Deno.serve(async (req) => {
   return ack;
 });
 
-function extractProviderMessageId(value: any): string | null {
-  const candidates = [
-    value?.key?.id, value?.message?.key?.id, value?.data?.key?.id,
-    value?.data?.message?.key?.id, value?.messageId, value?.data?.messageId, value?.id,
-  ];
-  return candidates.find((v) => typeof v === "string" && v.trim())?.trim() || null;
-}
-
-
 function extractDeliveryStatus(value: any): any {
   return value?.status ?? value?.messageStatus ?? value?.message_status ??
     value?.deliveryStatus ?? value?.delivery_status ?? value?.data?.status ??
@@ -419,46 +410,52 @@ function extractDeliveryStatus(value: any): any {
     value?.update?.status ?? value?.data?.update?.status ?? null;
 }
 
-function extractFailureMessage(value: any): string | null {
-  const candidate = value?.error?.message ?? value?.error ?? value?.data?.error?.message ??
-    value?.data?.error ?? value?.update?.error?.message ?? value?.data?.update?.error?.message;
-  if (candidate == null) return null;
-  return typeof candidate === "string" ? candidate.slice(0, 1000) : JSON.stringify(candidate).slice(0, 1000);
-}
-
-async function handleMessageUpdate(supabase: any, instanceName: string, update: any) {
-  const providerMessageId = extractProviderMessageId(update);
+async function handleMessageUpdate(supabase: any, instance: { id: string; organization_id: string }, update: any) {
+  if ((update?.fromMe ?? update?.key?.fromMe ?? update?.data?.fromMe) === false) return;
+  const providerId = deliveryMessageId(update);
   const status = normalizeDeliveryStatus(extractDeliveryStatus(update));
-  if (!providerMessageId || !status) {
-    console.warn("[wa-webhook] message update without usable id/status", { instance: instanceName, providerMessageId, status });
-    return;
-  }
+  if (!providerId || !status) return;
+  const previous = deliveryPredecessors(status);
+  if (!previous.length) return;
 
+  const scoped = (q: any) => q.eq("organization_id", instance.organization_id)
+    .eq("provider_message_id", providerId);
   const now = new Date().toISOString();
-  const failureMessage = status === "failed" ? extractFailureMessage(update) : null;
-  const rank: Record<string, number> = { pending: 0, sent: 1, delivered: 2, read: 3, failed: 4 };
-
-  const { data: currentMessages } = await supabase
-    .from("whatsapp_messages").select("id,status").eq("provider_message_id", providerMessageId).limit(20);
-
-  for (const current of currentMessages || []) {
-    const currentStatus = String(current.status || "sent").toLowerCase();
-    if (status !== "failed" && (rank[status] ?? 0) <= (rank[currentStatus] ?? 1)) continue;
-
-    const patch: Record<string, any> = { status };
-    if (status === "delivered") patch.delivered_at = now;
-    if (status === "read") { patch.read_at = now; patch.delivered_at = now; }
-    if (status === "failed") { patch.failed_at = now; if (failureMessage) patch.error_message = failureMessage; }
-    await supabase.from("whatsapp_messages").update(patch).eq("id", current.id);
+  // A confirmação pode chegar entre o aceite do provedor e o INSERT local.
+  for (let pass = 0; pass < 3; pass++) {
+    const [messages, queue] = await Promise.all([
+      scoped(supabase.from("whatsapp_messages").select("id,delivered_at"))
+        .eq("instance_id", instance.id).eq("direction", "outgoing").limit(2),
+      scoped(supabase.from("whatsapp_queue").select("id,delivered_at")).limit(2),
+    ]);
+    if (messages.error || queue.error) throw new Error("Falha ao consultar entrega");
+    if (messages.data?.length > 1 || queue.data?.length > 1) {
+      console.warn("[wa-webhook] ambiguous delivery update");
+      return;
+    }
+    for (const [table, column, row] of [
+      ["whatsapp_messages", "status", messages.data?.[0]],
+      ["whatsapp_queue", "delivery_status", queue.data?.[0]],
+    ] as const) {
+      if (!row) continue;
+      const patch: Record<string, unknown> = { [column]: status };
+      if (status === "delivered" || status === "read") {
+        patch.delivered_at = row.delivered_at || now;
+        if (status === "read") patch.read_at = now;
+        patch.failed_at = null;
+        patch.error_message = null;
+      }
+      if (status === "failed") {
+        patch.failed_at = now;
+        patch.error_message = "O WhatsApp informou falha na entrega.";
+      }
+      const { error } = await scoped(supabase.from(table).update(patch))
+        .eq("id", row.id).or(`${column}.is.null,${column}.in.(${previous.join(",")})`);
+      if (error) throw new Error("Falha ao registrar entrega");
+    }
+    if (messages.data?.length || pass === 2) return;
+    await new Promise(resolve => setTimeout(resolve, pass === 0 ? 350 : 800));
   }
-
-  const queuePatch: Record<string, any> = { delivery_status: status };
-  if (status === "delivered") queuePatch.delivered_at = now;
-  if (status === "read") { queuePatch.read_at = now; queuePatch.delivered_at = now; }
-  if (status === "failed") { queuePatch.failed_at = now; if (failureMessage) queuePatch.error_message = failureMessage; }
-  await supabase.from("whatsapp_queue").update(queuePatch).eq("provider_message_id", providerMessageId);
-
-  console.log("[wa-webhook] delivery update", { instance: instanceName, providerMessageId, status });
 }
 
 async function handleEvent(payload: any) {
@@ -473,7 +470,10 @@ async function handleEvent(payload: any) {
 
   if (normalizedEvent === "messages.update") {
     const dataItems = asArray(payload?.data || payload?.message || payload?.update || {});
-    for (const update of dataItems) await handleMessageUpdate(supabase, instanceName, update);
+    const { data: instance, error } = await supabase.from("whatsapp_instances")
+      .select("id,organization_id").eq("name", instanceName).maybeSingle();
+    if (error || !instance?.organization_id) return;
+    for (const update of dataItems) await handleMessageUpdate(supabase, instance, update);
     return;
   }
 

@@ -529,7 +529,7 @@ function QueueTab({ organizationId }: { organizationId: string }) {
                     <TableCell className="font-bold">{clientName(q.phone) || "—"}</TableCell>
                     <TableCell className="font-mono text-sm">{q.phone}</TableCell>
                     <TableCell className="max-w-[200px] truncate">{q.message}</TableCell>
-                    <TableCell>{statusBadge(q.status)}</TableCell>
+                    <TableCell>{statusBadge(q.status === "sent" && ["read", "delivered", "failed"].includes(q.delivery_status) ? q.delivery_status : q.status)}</TableCell>
                     <TableCell className="text-sm">{q.scheduled_for ? format(parseISO(q.scheduled_for), "dd/MM HH:mm") : "—"}</TableCell>
                     <TableCell className="text-sm">{q.sent_at ? format(parseISO(q.sent_at), "dd/MM HH:mm") : "—"}</TableCell>
                     <TableCell className="text-xs text-destructive max-w-[220px] break-words">{q.error_message || "—"}</TableCell>
