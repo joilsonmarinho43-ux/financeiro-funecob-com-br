@@ -139,11 +139,12 @@ describe("customer editor", () => {
     expect(screen.getByDisplayValue("Nome pendente")).toBeVisible();
   });
   it("never clears an unedited plan or invents an invoice", () => {
-    expect(invoiceChanges(null, "", undefined, [])).toEqual({});
-    expect(invoiceChanges(invoice, "", undefined, [])).toEqual({});
+    expect(invoiceChanges(null, undefined, undefined, [])).toEqual({});
+    expect(() => invoiceChanges(invoice, "", undefined, [])).toThrow("Informe o vencimento");
+    expect(invoiceChanges(invoice, undefined, undefined, [])).toEqual({});
     expect(invoiceChanges(invoice, "2030-03-01", undefined, [])).toEqual({ id: "bill", updated_at: invoice.updated_at, due_date: "2030-03-01" });
-    expect(invoiceChanges(invoice, "", "", [])).toMatchObject({ plan_id: null });
-    expect(invoiceChanges(invoice, "", "new", [{ id: "new", price: 20 }])).toMatchObject({ plan_id: "new", price: 20 });
+    expect(invoiceChanges(invoice, undefined, "", [])).toMatchObject({ plan_id: null });
+    expect(invoiceChanges(invoice, undefined, "new", [{ id: "new", price: 20 }])).toMatchObject({ plan_id: "new", price: 20 });
   });
 });
 
