@@ -42,14 +42,36 @@ async function postMessage(
   payload: Record<string, unknown>,
   variant: string,
 ): Promise<EvolutionSendResult> {
+  const instanceName = decodeURIComponent(sendUrl.split("/").pop() || "");
+  const maskedKey = apiKey.length > 4 ? `${apiKey.slice(0, 2)}***${apiKey.slice(-2)}` : "***";
+  console.log(
+    `[evolution] REQUEST variant=${variant} url=${sendUrl} instance=${instanceName} key=${maskedKey} payload=${
+      JSON.stringify(payload).slice(0, 400)
+    }`,
+  );
+
+  let response: Response;
   const startedAt = Date.now();
-  const response = await fetch(sendUrl, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(12000),
-    headers: { "Content-Type": "application/json", apikey: apiKey },
-    body: JSON.stringify(payload),
-  });
+  try {
+    response = await fetch(sendUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: apiKey },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    console.error(
+      `[evolution] NETWORK ERROR variant=${variant} url=${sendUrl} instance=${instanceName} error=${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    throw err;
+  }
   const body = await response.text();
-  console.log("[evolution]", { variant, status: response.status, ms: Date.now() - startedAt });
+  console.log(
+    `[evolution] RESPONSE variant=${variant} url=${sendUrl} instance=${instanceName} status=${response.status} ms=${
+      Date.now() - startedAt
+    } body=${body.slice(0, 800)}`,
+  );
   let parsed: unknown = null;
   try {
     parsed = body ? JSON.parse(body) : null;
@@ -71,7 +93,9 @@ async function postMessage(
 
 /**
  * Supports both Evolution API sendText contracts found in deployed versions.
- * Fall back to the other schema only after a definitive format rejection.
+ * The VPS runs Evolution API v1.6.0, which requires the legacy `textMessage`
+ * envelope, so that contract is tried first and the v2 root `text` contract is
+ * used only as a fallback when the server rejects the legacy schema.
  */
 /**
  * WhatsApp só renderiza negrito quando não há espaço logo após o "*" de
@@ -103,7 +127,7 @@ export async function sendEvolutionText(
         .select("name, logo_url, message_image_url, message_image_enabled").eq("id", branding.organizationId).maybeSingle();
       if (error) throw error;
       if (org) logo = await loadOrganizationLogo(branding.supabase, branding.organizationId, { ...org, logo_url: organizationMessageImage(org) });
-    } catch { console.error("[evolution] Logo unavailable"); }
+    } catch (error) { console.error("[evolution] Logo unavailable; sending text", error); }
     if (logo) {
       const media = { mediatype: "image", mimetype: logo.mimetype, media: logo.base64,
         fileName: logo.mimetype === "image/png" ? "logo.png" : "logo.jpg", caption: text };
@@ -111,7 +135,7 @@ export async function sendEvolutionText(
       const legacyMedia = await postMessage(mediaUrl, apiKey, {
         number, mediaMessage: media, options: { linkPreview: false },
       }, "v1-branded-image");
-      if (legacyMedia.ok || legacyMedia.messageId || ![400, 422].includes(legacyMedia.status) ||
+      if (legacyMedia.ok || ![400, 422].includes(legacyMedia.status) ||
         !/requires property|mediatype|mediaMessage/i.test(legacyMedia.body)) return legacyMedia;
       // Retry only a definitive schema rejection; never resend on an ambiguous outcome.
       return postMessage(mediaUrl, apiKey, { number, ...media }, "v2-branded-image");
@@ -123,7 +147,7 @@ export async function sendEvolutionText(
     options: { linkPreview: false },
   }, "v1-textMessage");
 
-  if (legacy.ok || legacy.messageId || !shouldRetryWithRootText(legacy.status, legacy.body)) return legacy;
+  if (legacy.ok || !shouldRetryWithRootText(legacy.status, legacy.body)) return legacy;
 
   return postMessage(sendUrl, apiKey, {
     number,

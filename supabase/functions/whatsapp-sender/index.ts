@@ -1,4 +1,3 @@
-import { checkSession, resumeSession, RECOVERY_MINUTES, shouldResume, isSessionError, nextWindow, retryCount, needsReview } from "../_shared/whatsappSession.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { sendEvolutionText } from "../_shared/evolutionSend.ts";
 
@@ -45,7 +44,17 @@ function normalizeBRPhone(raw: string): string {
   return digits;
 }
 
-class LookupUnavailable extends Error {}
+function extractEvolutionMessageId(payload: any): string | null {
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      const id = extractEvolutionMessageId(item);
+      if (id) return id;
+    }
+    return null;
+  }
+  const candidates = [payload?.key?.id, payload?.message?.key?.id, payload?.data?.key?.id, payload?.data?.message?.key?.id, payload?.id];
+  return candidates.find((value) => typeof value === "string" && value.trim().length > 0) || null;
+}
 
 async function resolveWhatsAppNumber(
   apiUrl: string,
@@ -63,14 +72,11 @@ async function resolveWhatsAppNumber(
   const response = await fetch(apiUrl + "/chat/whatsappNumbers/" + encodeURIComponent(instanceName), {
     method: "POST",
     headers: { "Content-Type": "application/json", apikey: apiKey },
-    body: JSON.stringify({ numbers: candidates }), redirect: "error", signal: AbortSignal.timeout(6500),
+    body: JSON.stringify({ numbers: candidates }),
   });
   const body = await response.json().catch(() => null);
 
   if (!response.ok || !Array.isArray(body)) {
-    if (isSessionError(JSON.stringify(body)) || [401, 403, 404, 429].includes(response.status) || response.status >= 500) {
-      throw new LookupUnavailable();
-    }
     throw new Error("Falha ao verificar destinatário WhatsApp (HTTP " + response.status + ")");
   }
 
@@ -132,213 +138,118 @@ function varyMessage(msg: string, level: string): string {
 }
 
 function getRandomDelay(min: number, max: number): number { return (Math.floor(Math.random() * (max - min + 1)) + min) * 1000; }
-
-// O cron roda mesmo sem fila. Não reconectar instâncias desligadas pelo usuário.
-async function refreshSession(db: any, inst: any, url: string, key: string) {
-  if (!url || !key || !inst.name) return false;
-  let observed = await checkSession(url, key, inst.name);
-  if (!observed.ok) return false;
-  if (inst.status === "connected" && observed.status === "connected" && !inst.recovery_after) return true;
-  const now = Date.now();
-  if (inst.recovery_after && Date.parse(inst.recovery_after) > now && observed.status !== "connected") return false;
-
-  const table = () => db.from("whatsapp_instances");
-  const slot = (query: any) => query.eq("id", inst.id).eq("organization_id", inst.organization_id);
-  let attempts = inst.recovery_attempts || 0;
-  let updatedAt = inst.updated_at;
-  if (shouldResume(observed, inst, now)) {
-    // Reservar a tentativa antes da chamada, inclusive se o worker expirar.
-    const { data: lease, error } = await slot(table().update({
-      recovery_attempts: attempts + 1,
-      recovery_after: new Date(now + RECOVERY_MINUTES[attempts] * 60000).toISOString(),
-      status: "disconnected", updated_at: new Date(now).toISOString(),
-    })).eq("updated_at", updatedAt).eq("status", inst.status).select("updated_at").maybeSingle();
-    if (error || !lease) return false;
-    attempts++;
-    updatedAt = lease.updated_at;
-    observed = await resumeSession(url, key, inst.name);
-    if (!observed.ok) return false;
-  }
-  if (observed.status === "connected") {
-    let others = table().select("id").eq("organization_id", inst.organization_id)
-      .eq("status", "connected").neq("id", inst.id);
-    others = inst.collector_id ? others.eq("collector_id", inst.collector_id) : others.is("collector_id", null);
-    const { data, error } = await others.limit(1);
-    if (error || data?.length) return false;
-  }
-  const open = observed.status === "connected";
-  const waiting = !open && attempts < RECOVERY_MINUTES.length;
-  const { data, error } = await slot(table().update({
-    status: observed.status,
-    recovery_after: waiting ? new Date(Date.now() + RECOVERY_MINUTES[Math.max(0, attempts - 1)] * 60000).toISOString() : null,
-    recovery_attempts: open ? 0 : attempts,
-    updated_at: new Date().toISOString(),
-  })).eq("updated_at", updatedAt).select("id").maybeSingle();
-  if (error || !data) return false;
-  if (attempts) console.log("[whatsapp-sender] recovery", { open, attempts });
-  return open;
-}
-
-const reviewMessage = "Envio sem confirmação. Confira a conversa antes de reenviar.";
-const defaults = { send_window_start: "08:00", send_window_end: "18:00", max_per_minute: 3,
-  max_per_hour: 60, max_per_day: 500, min_delay: 30, max_delay: 60,
-  randomness_level: "medium", auto_pause_enabled: true, shuffle_order: true };
+function getTemperatureDelay(temperature: string): number { switch (temperature) { case "quente": return 0.7; case "inadimplente_cronico": return 1.5; default: return 1.0; } }
 
 Deno.serve(async (req) => {
-  const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
-    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
-  });
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
-  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-  if (!serviceKey || req.headers.get("authorization") !== `Bearer ${serviceKey}`) return json({ error: "Forbidden" }, 403);
   try {
-    const db = createClient(Deno.env.get("SUPABASE_URL")!, serviceKey);
-    const sessionsOnly = new URL(req.url).searchParams.get("sessions_only") === "1";
-    const start = Date.now();
-    const now = new Date(start).toISOString();
-    const cutoff = new Date(start - 5 * 60000).toISOString();
-    const queue = () => db.from("whatsapp_queue");
-    // Uma reserva antes do POST pode ser repetida. Após iniciar o POST, o
-    // resultado pode ser desconhecido, então somente a conferência é segura.
-    const stale = (q: any) => q.eq("status", "sending").lt("claimed_at", cutoff)
-      .is("sent_at", null).is("provider_message_id", null);
-    const [released, held, settings, instances] = await Promise.all([
-      sessionsOnly ? { error: null } : stale(queue().update({ status: "retry", claimed_at: null })).is("dispatch_started_at", null),
-      sessionsOnly ? { error: null } : stale(queue().update({ status: "failed", failed_at: now, error_message: reviewMessage })).not("dispatch_started_at", "is", null),
-      db.from("global_settings").select("key,value").in("key", ["api_host", "global_api_key"]),
-      db.from("whatsapp_instances").select("*").or("status.eq.connected,recovery_after.not.is.null")
-        .not("organization_id", "is", null).order("updated_at", { ascending: false }),
-    ]);
-    if ([released, held, settings, instances].some(r => r.error)) throw new Error("readiness");
-    const gs = Object.fromEntries((settings.data || []).map(s => [s.key, s.value]));
-    const available = new Map<string, any>();
-    let unavailable = 0;
-    const all = instances.data || [];
-    for (let i = 0; i < all.length && Date.now() - start < 14000; i += 4) {
-      await Promise.all(all.slice(i, i + 4).map(async inst => {
-        const url = normalizeEvolutionUrl(inst.api_url || gs.api_host || envEvolutionUrl());
-        const key = inst.api_key || gs.global_api_key || envEvolutionKey();
-        if (await refreshSession(db, inst, url, key)) {
-          // A fila de cobranças da empresa nunca usa um número de cobrador.
-          if (!inst.collector_id) available.set(inst.organization_id, { inst, url, key });
-        } else unavailable++;
-      }));
+    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+    const supabase = createClient(supabaseUrl, serviceRoleKey);
+    const now = new Date();
+    const nowISO = now.toISOString();
+    const staleISO = new Date(Date.now() - 10 * 60_000).toISOString();
+    await supabase.from("whatsapp_queue").update({ status: "queued", scheduled_for: null }).eq("status", "sending").lt("created_at", staleISO);
+    const { data: queueItems, error: queueErr } = await supabase.from("whatsapp_queue").select("*").or("status.eq.queued,status.eq.retry").or(`scheduled_for.is.null,scheduled_for.lte.${nowISO}`).order("created_at", { ascending: true }).limit(20);
+    if (queueErr) throw queueErr;
+    if (!queueItems || queueItems.length === 0) return new Response(JSON.stringify({ message: "No messages to process", sent: 0 }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const { data: globalSettings } = await supabase.from("global_settings").select("key, value").in("key", ["api_host", "global_api_key"]);
+    const gs: Record<string, string> = {}; (globalSettings || []).forEach((s: any) => { gs[s.key] = s.value; });
+    const orgIds = [...new Set(queueItems.map((q: any) => q.organization_id).filter(Boolean))];
+    const orgConfigs: Record<string, any> = {};
+    for (const orgId of orgIds) {
+      const { data: config } = await supabase.from("whatsapp_send_config").select("*").eq("organization_id", orgId).maybeSingle();
+      orgConfigs[orgId] = config || { send_window_start: "08:00", send_window_end: "18:00", max_per_minute: 3, max_per_hour: 60, max_per_day: 500, min_delay: 30, max_delay: 60, randomness_level: "medium", auto_pause_enabled: true, shuffle_order: true };
     }
-    if (sessionsOnly) return json({ success: true, sessions_only: true, ready: available.size, unavailable });
-    let sent = 0, failed = 0, paused = 0, pending = 0;
-    for (const [orgId, { inst, url, key }] of available) {
-      if (Date.now() - start >= 20000) break;
-      const due = () => queue().select("*").eq("organization_id", orgId).in("status", ["queued", "retry"])
-        .is("provider_message_id", null).is("sent_at", null).is("dispatch_started_at", null)
-        .or(`scheduled_for.is.null,scheduled_for.lte.${now}`);
-      const { data: items, error: queueError } = await due().order("created_at").limit(20);
-      if (queueError) throw queueError;
-      if (!items?.length) continue;
-      pending += items.length;
-      const { data: custom, error: configError } = await db.from("whatsapp_send_config")
-        .select("*").eq("organization_id", orgId).maybeSingle();
-      if (configError) throw configError;
-      const config = { ...defaults, ...custom };
-      const windowStart = nextWindow(Date.now(), config.send_window_start || "08:00", config.send_window_end || "18:00");
-      if (windowStart) {
-        const { error } = await queue().update({ scheduled_for: windowStart })
-          .in("id", items.map(i => i.id)).in("status", ["queued", "retry"])
-          .or(`scheduled_for.is.null,scheduled_for.lte.${now}`);
-        if (error) throw error;
-        paused += items.length;
-        continue;
-      }
+    const rateLimits: Record<string, { minute: number; hour: number; day: number }> = {};
+    for (const orgId of orgIds) {
+      const oneMinAgo = new Date(Date.now() - 60000).toISOString(), oneHourAgo = new Date(Date.now() - 3600000).toISOString(), oneDayAgo = new Date(Date.now() - 86400000).toISOString();
+      const [minRes, hourRes, dayRes] = await Promise.all([
+        supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", orgId).eq("status", "sent").gte("sent_at", oneMinAgo),
+        supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", orgId).eq("status", "sent").gte("sent_at", oneHourAgo),
+        supabase.from("whatsapp_queue").select("*", { count: "exact", head: true }).eq("organization_id", orgId).eq("status", "sent").gte("sent_at", oneDayAgo),
+      ]);
+      rateLimits[orgId] = { minute: minRes.count || 0, hour: hourRes.count || 0, day: dayRes.count || 0 };
+    }
+    let itemsToProcess = [...queueItems];
+    if (orgIds.some(id => orgConfigs[id]?.shuffle_order)) for (let i = itemsToProcess.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [itemsToProcess[i], itemsToProcess[j]] = [itemsToProcess[j], itemsToProcess[i]]; }
+    let sent = 0, failed = 0, paused = 0;
+    for (const item of itemsToProcess) {
+      const orgId = item.organization_id, config = orgConfigs[orgId] || orgConfigs[orgIds[0]], limits = rateLimits[orgId] || { minute: 0, hour: 0, day: 0 };
+      const currentHour = now.getUTCHours() - 3, currentMinute = now.getUTCMinutes();
+      const [startH, startM] = (config.send_window_start || "08:00").split(":").map(Number), [endH, endM] = (config.send_window_end || "18:00").split(":").map(Number);
+      const adjustedHour = currentHour < 0 ? currentHour + 24 : currentHour, currentTime = adjustedHour * 60 + currentMinute, startTime = startH * 60 + (startM || 0), endTime = endH * 60 + (endM || 0);
+      if (currentTime < startTime || currentTime >= endTime) { const tomorrow = new Date(now); tomorrow.setUTCHours(startH + 3, Math.floor(Math.random() * 59), 0); if (tomorrow <= now) tomorrow.setDate(tomorrow.getDate() + 1); await supabase.from("whatsapp_queue").update({ scheduled_for: tomorrow.toISOString() }).eq("id", item.id); paused++; continue; }
       if (config.auto_pause_enabled) {
-        const counts = await Promise.all([60000, 3600000, 86400000].map(ms => queue()
-          .select("id", { count: "exact", head: true }).eq("organization_id", orgId)
-          .eq("status", "sent").gte("sent_at", new Date(Date.now() - ms).toISOString())));
-        if (counts.some(r => r.error || r.count === null)) throw new Error("limits");
-        const caps = [config.max_per_minute, config.max_per_hour, config.max_per_day];
-        if (counts.some((r, i) => (r.count ?? 0) >= caps[i])) { paused++; continue; }
+        if (limits.minute >= config.max_per_minute || limits.hour >= config.max_per_hour) { paused++; continue; }
+        if (limits.day >= config.max_per_day) { const tomorrow = new Date(now); tomorrow.setDate(tomorrow.getDate() + 1); tomorrow.setUTCHours(startH + 3, Math.floor(Math.random() * 30), 0); await supabase.from("whatsapp_queue").update({ scheduled_for: tomorrow.toISOString() }).eq("id", item.id); paused++; continue; }
       }
-      // O intervalo de envio é persistido, sem sleep dentro do worker de 60 s.
-      let delay = getRandomDelay(config.min_delay ?? 30, config.max_delay ?? 60);
-      if (config.randomness_level === "high" && Math.random() < 0.125) delay += getRandomDelay(60, 180);
-      const leaseUntil = new Date(Date.now() + Math.max(45000, delay)).toISOString();
-      const { data: slot, error: slotError } = await db.from("whatsapp_instances")
-        .update({ send_after: leaseUntil }).eq("id", inst.id).eq("organization_id", orgId)
-        .eq("status", "connected").or(`send_after.is.null,send_after.lte.${now}`).select("id").maybeSingle();
-      if (slotError) throw slotError;
-      if (!slot) { paused++; continue; }
-      const item = items[config.shuffle_order ? Math.floor(Math.random() * items.length) : 0];
-      const tries = retryCount(item.error_message);
-      const claimedAt = new Date().toISOString();
-      const { data: claim, error: claimError } = await queue().update({ status: "sending", claimed_at: claimedAt })
-        .eq("id", item.id).eq("organization_id", orgId).eq("status", item.status)
-        .is("sent_at", null).is("provider_message_id", null).is("dispatch_started_at", null)
-        .or(`scheduled_for.is.null,scheduled_for.lte.${now}`).select("id").maybeSingle();
-      if (claimError) throw claimError;
-      if (!claim) continue;
-      const owned = (q: any) => q.eq("id", item.id).eq("status", "sending").eq("claimed_at", claimedAt)
-        .is("sent_at", null).is("provider_message_id", null);
-      async function finalize(fields: Record<string, unknown>) {
-        const { data, error } = await owned(queue().update(fields)).select("id").maybeSingle();
-        if (error || !data) throw new Error("queue write");
-      }
-      if (tries >= MAX_RETRIES || needsReview(item.error_message)) {
-        await finalize({ status: "failed", failed_at: now, error_message: tries >= MAX_RETRIES ? "Limite de tentativas atingido" : reviewMessage });
-        failed++;
-        continue;
-      }
-      let destination: string;
+      let selectedInstanceId: string | null = null;
       try {
-        destination = (await resolveWhatsAppNumber(url, key, inst.name, normalizeBRPhone(item.phone))).destination;
-      } catch (error) {
-        const state = await checkSession(url, key, inst.name);
-        const offline = error instanceof LookupUnavailable || !state.ok || state.status !== "connected";
-        const count = offline ? tries : tries + 1;
-        const exhausted = count >= MAX_RETRIES;
-        const reason = offline ? "Aguardando WhatsApp. Envio não iniciado." :
-          error instanceof Error && /^Falha ao verificar destinatário WhatsApp \(HTTP \d+\)$/.test(error.message)
-            ? error.message : "Não foi possível confirmar o destinatário.";
-        await finalize({
-          status: exhausted ? "failed" : "retry", claimed_at: null,
-          failed_at: exhausted ? now : null,
-          scheduled_for: new Date(Date.now() + (offline ? 120000 : 30000 * 2 ** tries)).toISOString(),
-          error_message: `[retry:${count}] ${reason}`,
+        const retryCount = parseInt(item.error_message?.match(/\[retry:(\d+)\]/)?.[1] || "0");
+        if (retryCount >= MAX_RETRIES) { await supabase.from("whatsapp_queue").update({ status: "failed", error_message: `Máximo de ${MAX_RETRIES} tentativas excedido. ${item.error_message || ""}` }).eq("id", item.id); failed++; continue; }
+        const { data: claimed } = await supabase.from("whatsapp_queue").update({ status: "sending" }).eq("id", item.id).eq("status", item.status).select("id");
+        if (!claimed || claimed.length === 0) continue;
+        const { data: instance } = await supabase.from("whatsapp_instances").select("*").eq("organization_id", item.organization_id).eq("status", "connected").order("updated_at", { ascending: false }).limit(1).maybeSingle();
+        selectedInstanceId = instance?.id || null;
+        const apiUrl = normalizeEvolutionUrl(instance?.api_url || gs.api_host || envEvolutionUrl());
+        const apiKey = instance?.api_key || gs.global_api_key || envEvolutionKey();
+        const instanceName = instance?.name || "";
+        if (!instanceName || !apiUrl || !apiKey) { const retryAt = new Date(Date.now() + 5 * 60_000).toISOString(); await supabase.from("whatsapp_queue").update({ status: "queued", scheduled_for: retryAt, error_message: "Aguardando reconexão do WhatsApp — nenhuma tentativa consumida" }).eq("id", item.id); paused++; continue; }
+        const phone = normalizeBRPhone(item.phone);
+        const resolved = await resolveWhatsAppNumber(apiUrl, apiKey, instanceName, phone);
+        const destination = resolved.destination;
+        const sendUrl = apiUrl + "/message/sendText/" + instanceName;
+        const variedMessage = varyMessage(item.message, config.randomness_level || "medium");
+        console.log("[whatsapp-sender] Sending verified destination to " + phone.slice(0, 4) + "**** (attempt " + (retryCount + 1) + ")");
+        const sendResult = await sendEvolutionText(sendUrl, apiKey, destination, variedMessage, { supabase, organizationId: item.organization_id });
+        if (!sendResult.ok || !sendResult.messageId) throw new Error("API " + sendResult.status + " sem confirmação: " + sendResult.body.slice(0, 300));
+        const providerMessageId = sendResult.messageId;
+        const sentAt = new Date().toISOString();
+
+        const { error: queueUpdateError } = await supabase.from("whatsapp_queue").update({
+          status: "sent",
+          sent_at: sentAt,
+          provider_message_id: providerMessageId,
+          delivery_status: "sent",
+          error_message: null,
+        }).eq("id", item.id);
+        if (queueUpdateError) throw queueUpdateError;
+
+        const { error: messageInsertError } = await supabase.from("whatsapp_messages").insert({
+          organization_id: item.organization_id,
+          client_id: item.client_id || null,
+          phone: destination,
+          message: variedMessage,
+          direction: "outgoing",
+          status: "sent",
+          instance_id: instance?.id || null,
+          provider_message_id: providerMessageId,
+          sent_at: sentAt,
         });
-        if (exhausted) failed++; else paused++;
-        continue;
+        if (messageInsertError) throw messageInsertError;
+        limits.minute++; limits.hour++; limits.day++; sent++;
+        console.log(`[whatsapp-sender] Accepted ${providerMessageId.slice(0, 8)} for ${phone.slice(0, 4)}****`);
+      } catch (err) {
+        const errorMsg = err instanceof Error ? err.message : "Unknown error", retryCount = parseInt(item.error_message?.match(/\[retry:(\d+)\]/)?.[1] || "0"), nextRetry = retryCount + 1;
+        console.error(`[whatsapp-sender] Failed ${item.phone.slice(0, 4)}**** (attempt ${nextRetry}):`, errorMsg.replace(/apikey[=:]\s*\S+/gi, "apikey=***"));
+        const lowerError = errorMsg.toLowerCase(), isConnectionClosed = lowerError.includes("connection closed") || lowerError.includes("not connected") || lowerError.includes("connection close"), isInstanceInvalid = lowerError.includes("does not exist") || lowerError.includes("api 401") || lowerError.includes("unauthorized");
+        if (isInstanceInvalid) {
+          if (selectedInstanceId) await supabase.from("whatsapp_instances").update({ status: "disconnected" }).eq("id", selectedInstanceId);
+          const retryAt = new Date(Date.now() + 10 * 60_000).toISOString(); await supabase.from("whatsapp_queue").update({ status: "queued", scheduled_for: retryAt, error_message: "Instância do WhatsApp inválida no servidor — reconecte para retomar os envios" }).eq("id", item.id); failed++;
+        } else if (isConnectionClosed) {
+          const retryAt = new Date(Date.now() + 5 * 60_000).toISOString(); await supabase.from("whatsapp_queue").update({ status: "queued", scheduled_for: retryAt, error_message: "Aguardando reconexão do WhatsApp — erro de sessão fechada" }).eq("id", item.id); failed++;
+        } else if (nextRetry < MAX_RETRIES) {
+          const backoffMs = 30000 * Math.pow(2, retryCount), retryAt = new Date(Date.now() + backoffMs).toISOString(); await supabase.from("whatsapp_queue").update({ status: "retry", scheduled_for: retryAt, error_message: `[retry:${nextRetry}] ${errorMsg}` }).eq("id", item.id);
+        } else { await supabase.from("whatsapp_queue").update({ status: "failed", error_message: `[retry:${nextRetry}] ${errorMsg}` }).eq("id", item.id); failed++; }
       }
-      if (Date.now() - start >= 29000) {
-        await finalize({ status: "retry", claimed_at: null });
-        break;
-      }
-      const message = varyMessage(item.message, config.randomness_level || "medium");
-      const { data: reserved, error: reserveError } = await owned(queue().update({
-        dispatch_started_at: new Date().toISOString(),
-      })).is("dispatch_started_at", null).select("id").maybeSingle();
-      if (reserveError) throw reserveError;
-      if (!reserved) continue;
-      const result = await sendEvolutionText(url + "/message/sendText/" + encodeURIComponent(inst.name),
-        key, destination, message, { supabase: db, organizationId: orgId }).catch(() => null);
-      if (!result?.ok || !result.messageId) {
-        await finalize({ status: "failed", failed_at: new Date().toISOString(), error_message: reviewMessage,
-          provider_message_id: result?.messageId || null });
-        failed++;
-        continue;
-      }
-      const sentAt = new Date().toISOString();
-      await finalize({
-        status: "sent", sent_at: sentAt, provider_message_id: result.messageId,
-        delivery_status: "sent", error_message: null, failed_at: null,
-      });
-      sent++;
-      // O histórico auxiliar nunca devolve à fila uma entrega já aceita.
-      const { error: historyError } = await db.from("whatsapp_messages").insert({
-        organization_id: orgId, phone: destination, message, direction: "outgoing", status: "sent",
-        instance_id: inst.id, provider_message_id: result.messageId, sent_at: sentAt,
-      });
-      if (historyError) console.error("[whatsapp-sender] history insert failed");
+      let baseDelay = getRandomDelay(config.min_delay || 30, config.max_delay || 60);
+      if (config.randomness_level === "high" && Math.random() < 0.125) { baseDelay += getRandomDelay(60, 180); }
+      await new Promise((r) => setTimeout(r, baseDelay));
     }
-    return json({ success: true, sent, failed, paused, pending, unavailable, ready: available.size });
-  } catch {
-    console.error("[whatsapp-sender] worker failed");
-    return json({ error: "Falha ao processar a fila" }, 500);
+    return new Response(JSON.stringify({ success: true, sent, failed, paused, total: queueItems.length }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+  } catch (error) {
+    console.error("[whatsapp-sender] Fatal error:", error);
+    return new Response(JSON.stringify({ error: error instanceof Error ? error.message : "Unknown error" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
   }
 });
