@@ -6,14 +6,22 @@ import { Badge } from "@/components/ui/badge";
 
 export function CustomerGeneralTab({ client }: { client: any }) {
   const { data, isLoading } = useQuery({
-    queryKey: ["customer-general", client?.id],
+    queryKey: ["customer-general", client?.id, client?.next_plan_id, client?.next_due_date],
     queryFn: async () => {
       const [{ data: lastPaid }, { data: nextOpen }, { data: lastPlan }] = await Promise.all([
         supabase.from("invoices").select("paid_date, amount").eq("client_id", client.id).eq("status", "pago").order("paid_date", { ascending: false }).limit(1).maybeSingle(),
         supabase.from("invoices").select("due_date, amount, plan_id, plans(name, price)").eq("client_id", client.id).eq("status", "aberto").is("paid_date", null).order("due_date").order("id").limit(1).maybeSingle(),
         supabase.from("invoices").select("plan_id, plans(name, price)").eq("client_id", client.id).not("plan_id", "is", null).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       ]);
-      return { lastPaid, nextOpen, plan: (nextOpen ? nextOpen.plans : lastPlan?.plans) };
+      let plan = nextOpen ? nextOpen.plans : lastPlan?.plans;
+      if (!nextOpen && (client.next_plan_id || client.next_due_date)) {
+        const { data: savedPlan } = client.next_plan_id
+          ? await supabase.from("plans").select("name, price").eq("id", client.next_plan_id)
+            .eq("organization_id", client.organization_id).maybeSingle()
+          : { data: null };
+        plan = savedPlan;
+      }
+      return { lastPaid, nextOpen, plan, dueDate: nextOpen?.due_date || client.next_due_date };
     },
     enabled: !!client?.id,
     staleTime: 60 * 1000,
@@ -41,7 +49,7 @@ export function CustomerGeneralTab({ client }: { client: any }) {
         label="Status"
         value={<Badge variant="outline" className="text-[10px]">{client.status}</Badge>}
       />
-      <Row label="Próximo vencimento" value={data?.nextOpen?.due_date ? formatDateBR(data.nextOpen.due_date) : "—"} />
+      <Row label="Próximo vencimento" value={data?.dueDate ? formatDateBR(data.dueDate) : "—"} />
       <Row label="Data de cadastro" value={formatDateBR(client.created_at)} />
       <Row label="Último pagamento" value={data?.lastPaid?.paid_date ? `${formatDateBR(data.lastPaid.paid_date)} • ${formatCurrency(data.lastPaid.amount)}` : "—"} />
     </div>
