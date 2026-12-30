@@ -1,3 +1,4 @@
+import { checkSession, isOpen, readState } from "../_shared/whatsappSession.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { requireOrgAuth } from "../_shared/requireOrgAuth.ts";
 
@@ -35,8 +36,6 @@ function webhookPayloads(targetUrl: string) {
     events: PIX_WEBHOOK_EVENTS,
   };
   return [
-    flat,
-    { webhook: flat },
     {
       webhook: {
         enabled: true,
@@ -46,6 +45,8 @@ function webhookPayloads(targetUrl: string) {
         events: PIX_WEBHOOK_EVENTS,
       },
     },
+    flat,
+    { webhook: flat },
   ];
 }
 
@@ -145,7 +146,7 @@ async function fetchRecentMessages(apiCall: (url: string, options: RequestInit) 
         body: JSON.stringify(a.body),
       });
       const text = await res.text();
-      details.push({ path: a.path, status: res.status, ok: res.ok, body: text.slice(0, 200) });
+      details.push({ path: a.path, status: res.status, ok: res.ok });
       if (!res.ok) continue;
       const json = text ? JSON.parse(text) : null;
       const messages = extractMessages(json).filter((m: any) => {
@@ -155,7 +156,7 @@ async function fetchRecentMessages(apiCall: (url: string, options: RequestInit) 
       });
       if (messages.length > 0) return { messages, details };
     } catch (e) {
-      details.push({ path: a.path, ok: false, error: String(e instanceof Error ? e.message : e) });
+      details.push({ path: a.path, ok: false, error: "Falha ao consultar a Evolution" });
     }
   }
   return { messages: [], details };
@@ -176,11 +177,27 @@ async function ensurePixWebhook(
       headers: { "Content-Type": "application/json", apikey: apiKey },
       body: JSON.stringify(payload),
     });
-    const text = await resp.text();
-    attempts.push({ ok: resp.ok, status: resp.status, body: text.slice(0, 300), shape: ("webhook" in payload) ? "nested" : "flat" });
+    await resp.body?.cancel().catch(() => {});
+    attempts.push({ ok: resp.ok, status: resp.status, shape: ("webhook" in payload) ? "nested" : "flat" });
     if (resp.ok) return { ok: true, attempts };
   }
   return { ok: false, attempts };
+}
+
+function sessionResponse(data: Record<string, unknown>, code = 200) {
+  return new Response(JSON.stringify(data), {
+    status: code, headers: { ...corsHeaders, "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+function uncertainSession(http?: number) {
+  const reason = http === 401 || http === 403 ? "A Evolution recusou a autenticação."
+    : http === 404 ? "A instância ou o endereço da Evolution não foi encontrado."
+    : "Não foi possível confirmar a conexão com a Evolution.";
+  return sessionResponse({
+    success: false, status: "unknown", provider_status: http,
+    error: reason + " O último estado salvo foi mantido. Confira a configuração e consulte Status novamente.",
+  }, 502);
 }
 
 async function requestQrCode(
@@ -190,29 +207,22 @@ async function requestQrCode(
   instanceName: string,
 ) {
   const url = `${baseUrl}/instance/connect/${encodeURIComponent(instanceName)}`;
-  const maskedKey = apiKey.length > 4 ? `${apiKey.slice(0, 2)}***${apiKey.slice(-2)}` : "***";
-  console.log(`[whatsapp-manager] QR REQUEST url=${url} instance=${instanceName} key=${maskedKey}`);
 
-  const qrResp = await apiCall(url, { method: "GET", headers: { apikey: apiKey } });
+  const qrResp = await apiCall(url, {
+    method: "GET", headers: { apikey: apiKey }, signal: AbortSignal.timeout(10000),
+  });
   const text = await qrResp.text();
   let data: any = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
   const qrCode = qrResp.ok ? extractQrCode(data) : null;
 
-  console.log(
-    `[whatsapp-manager] QR RESPONSE instance=${instanceName} status=${qrResp.status} shape=${
-      JSON.stringify(responseShape(data))
-    } has_base64=${typeof data?.base64 === "string"} has_code=${typeof data?.code === "string"} qr_len=${
-      qrCode ? qrCode.length : 0
-    } body=${text.slice(0, 200)}`,
-  );
+  console.log("[whatsapp-manager] QR", { status: qrResp.status, available: !!qrCode });
 
   return {
     ok: qrResp.ok,
     status: qrResp.status,
     data,
     qrCode,
-    body: text.slice(0, 300),
   };
 }
 
@@ -313,7 +323,7 @@ Deno.serve(async (req) => {
     const { data: globalSettings } = await supabase
       .from("global_settings")
       .select("key, value")
-      .in("key", ["api_host", "global_api_key", "webhook_url"]);
+      .in("key", ["api_host", "global_api_key"]);
 
     const gs: Record<string, string> = {};
     (globalSettings || []).forEach((s: any) => { gs[s.key] = s.value; });
@@ -329,7 +339,7 @@ Deno.serve(async (req) => {
     }
     const pixWebhookUrl = `${supabaseUrl}/functions/v1/whatsapp-webhook?secret=${encodeURIComponent(webhookSecret)}`;
 
-    if (!apiHost || !globalApiKey) {
+    if (action === "create_instance" && (!apiHost || !globalApiKey)) {
       return new Response(JSON.stringify({ 
         error: "API de WhatsApp não configurada. Vá em Configurações Globais e preencha o API Host e a Global API Key." 
       }), {
@@ -340,20 +350,8 @@ Deno.serve(async (req) => {
 
     const baseUrl = apiHost.replace(/\/$/, "");
 
-    // Helper to make API calls with error handling
     async function apiCall(url: string, options: RequestInit): Promise<Response> {
-      try {
-        return await fetch(url, options);
-      } catch (e) {
-        console.error(`[whatsapp-manager] API call failed to ${url}:`, e);
-        // If HTTPS fails, try HTTP fallback
-        if (url.startsWith("https://")) {
-          const httpUrl = url.replace("https://", "http://");
-          console.log(`[whatsapp-manager] Retrying with HTTP: ${httpUrl}`);
-          return await fetch(httpUrl, options);
-        }
-        throw e;
-      }
+      return fetch(url, { ...options, redirect: "error", signal: options.signal || AbortSignal.timeout(10000) });
     }
 
     // ─── CREATE INSTANCE ───
@@ -386,9 +384,9 @@ Deno.serve(async (req) => {
       const created = await createEvolutionInstance(apiCall, baseUrl, globalApiKey, instance_name, pixWebhookUrl);
 
       if (!created.ok) {
-        console.error("API create error:", created.body);
+        console.error("API create error");
         if (!created.body.includes("already") && !created.body.includes("exists")) {
-          return new Response(JSON.stringify({ error: `Erro ao criar instância: ${created.status} - ${created.body}` }), {
+          return new Response(JSON.stringify({ error: `Erro ao criar instância: ${created.status}` }), {
             status: 500,
             headers: { ...corsHeaders, "Content-Type": "application/json" },
           });
@@ -417,11 +415,6 @@ Deno.serve(async (req) => {
 
       try {
         const wh = await ensurePixWebhook(baseUrl, globalApiKey, instance_name, pixWebhookUrl, apiCall);
-        await supabase.from("global_settings").upsert({
-          key: "webhook_url",
-          value: pixWebhookUrl,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: "key" });
         if (!wh.ok) {
           await supabase.from("system_logs").insert({
             action: "whatsapp_pix_webhook_config_failed",
@@ -430,11 +423,11 @@ Deno.serve(async (req) => {
           });
         }
       } catch (e) {
-        console.error("PIX webhook setup failed:", e);
+        console.error("PIX webhook setup failed");
         await supabase.from("system_logs").insert({
           action: "whatsapp_pix_webhook_config_error",
           organization_id,
-          details: { instance_name, error: String(e instanceof Error ? e.message : e) },
+          details: { instance_name, error: "Falha ao consultar a Evolution" },
         });
       }
 
@@ -445,7 +438,7 @@ Deno.serve(async (req) => {
           const qr = await requestQrCode(apiCall, baseUrl, globalApiKey, instance_name);
           qrCode = qr.qrCode;
         } catch (e) {
-          console.error("QR fetch error:", e);
+          console.error("QR fetch error");
         }
       }
 
@@ -459,8 +452,10 @@ Deno.serve(async (req) => {
       });
     }
 
-    // ─── GET QR CODE ───
-    if (action === "get_qr") {
+
+    // Mesmo para clientes antigos, recuperar uma sessão nunca significa excluir o vínculo.
+    const recover = action === "reset_session" || action === "restart_connection";
+    if (action === "get_qr" || action === "check_status" || recover) {
       if (!instance_id) {
         return new Response(JSON.stringify({ error: "instance_id required" }), {
           status: 400,
@@ -484,207 +479,70 @@ Deno.serve(async (req) => {
       const instApiUrl = resolveApiUrl(inst.api_url, apiHost);
       const instApiKey = inst.api_key || globalApiKey;
 
-      // Evolution v1.6.0 já devolve um QR válido em /instance/connect mesmo com
-      // o estado "connecting". Então pedimos o QR primeiro e só derrubamos a
-      // sessão (logout) se a API realmente não devolver QR nenhum.
-      let state = "";
-      try {
-        const stateResp = await apiCall(`${instApiUrl}/instance/connectionState/${encodeURIComponent(inst.name)}`, {
-          method: "GET",
-          headers: { apikey: instApiKey },
-        });
-        const stateText = await stateResp.text();
-        let stateData: any = null;
-        try { stateData = stateText ? JSON.parse(stateText) : null; } catch { /* ignore */ }
-        state = String(stateData?.instance?.state || stateData?.state || "");
-        console.log(`[whatsapp-manager] state instance=${inst.name} status=${stateResp.status} state=${state}`);
-      } catch (e) {
-        console.warn("[whatsapp-manager] state pre-check failed", String(e));
-      }
+      const check = () => checkSession(instApiUrl, instApiKey, inst.name);
+      const initial = await check();
+      if (initial.ok === false) return uncertainSession(initial.http);
+      let state = initial.state;
+      let mappedStatus = initial.status;
 
-      if (state === "open" || state === "connected") {
-        await supabase.from("whatsapp_instances").update({ status: "connected" }).eq("id", instance_id);
-        return new Response(JSON.stringify({ success: true, status: "connected", instance_name: inst.name }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
+      if (action !== "check_status" && initial.status !== "connected") {
+        const name = encodeURIComponent(inst.name);
+        // No contrato da Evolution 2.4.0, uma sessão fechada usa /connect.
+        // Reiniciar só é permitido em um pedido explícito e com estado conhecido.
+        if (recover && initial.status === "pairing") {
+          const restart = await apiCall(`${instApiUrl}/instance/restart/${name}`, {
+            method: "POST", headers: { apikey: instApiKey }, signal: AbortSignal.timeout(10000),
+          }).catch(() => null);
+          if (!restart) return uncertainSession();
+          await restart.body?.cancel().catch(() => {});
+          if (!restart.ok) return uncertainSession(restart.status);
+        } else {
+          const qr = await requestQrCode(apiCall, instApiUrl, instApiKey, inst.name).catch(() => null);
+          if (!qr) return uncertainSession();
+          if (!qr.ok || qr.data?.error) return uncertainSession(qr.status);
+          if (isOpen(readState(qr.data))) {
+            state = "open";
+            mappedStatus = "connected";
+          } else if (qr.qrCode && !recover) {
+            // A Evolution pode devolver QR durante a retomada do vínculo salvo.
+            await new Promise(resolve => setTimeout(resolve, 2500));
+            const observed = await check();
+            if (!observed.ok) return uncertainSession(observed.http);
+            if (observed.status === "connected") {
+              state = observed.state;
+              mappedStatus = "connected";
+            } else {
+              const { error } = await supabase.from("whatsapp_instances")
+                .update({ status: "pairing", recovery_after: null, recovery_attempts: 0 }).eq("id", instance_id).eq("updated_at", inst.updated_at);
+              if (error) return sessionResponse({ error: "Falha ao registrar o pareamento." }, 503);
+              return sessionResponse({
+                success: true, qr_code: qr.qrCode, instance_name: inst.name,
+                status: "pairing", pairing_code: qr.data?.pairingCode || null,
+              });
+            }
+          }
+        }
 
-      let qr = await requestQrCode(apiCall, instApiUrl, instApiKey, inst.name);
-      let recovered = false;
-
-      // Sem QR (ou credencial recusada) → derruba a sessão presa e tenta de novo.
-      if (!qr.ok || !qr.qrCode) {
-        await apiCall(`${instApiUrl}/instance/logout/${encodeURIComponent(inst.name)}`, {
-          method: "DELETE",
-          headers: { apikey: instApiKey },
-        }).catch(() => null);
-        await new Promise((r) => setTimeout(r, 1500));
-        qr = await requestQrCode(apiCall, instApiUrl, instApiKey, inst.name);
-        recovered = true;
-      }
-
-      if (!qr.ok && !qr.qrCode) {
-        return new Response(JSON.stringify({
-          error: `Erro ao obter QR (HTTP ${qr.status}): ${qr.body}`,
-          status_code: qr.status,
-          instance_name: inst.name,
-        }), {
-          status: 502,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const qrCode = qr.qrCode;
-
-      if (!qrCode) {
-        console.warn("[whatsapp-manager] QR not returned", {
-          instance: inst.name,
-          status: qr.status,
-          shape: responseShape(qr.data),
-        });
-      }
-
-      await supabase.from("whatsapp_instances").update({ status: "pairing" }).eq("id", instance_id);
-
-      return new Response(JSON.stringify({
-        success: true,
-        qr_code: qrCode,
-        pairing_code: qr.data?.pairingCode || null,
-        instance_name: inst.name,
-        status: qrCode ? "pairing" : "qr_unavailable",
-        recovered,
-        provider_status: qr.status,
-        provider_shape: responseShape(qr.data),
-        diagnostic: qrCode ? null : "A Evolution API respondeu sem QR Code. A instância pode estar travada em connecting/pairing; use reset_session ou reinicie a instância no servidor Evolution.",
-      }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-
-    }
-
-    // ─── RESET STUCK SESSION ───
-    if (action === "reset_session") {
-      if (!instance_id) {
-        return new Response(JSON.stringify({ error: "instance_id required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const { data: inst } = await supabase
-        .from("whatsapp_instances")
-        .select("*")
-        .eq("id", instance_id)
-        .single();
-
-      if (!inst) {
-        return new Response(JSON.stringify({ error: "Instance not found" }), {
-          status: 404,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const instApiUrl = resolveApiUrl(inst.api_url, apiHost);
-      const instApiKey = inst.api_key || globalApiKey;
-      const attempts: any[] = [];
-
-      for (const step of [
-        { label: "restart-put", method: "PUT", path: `/instance/restart/${encodeURIComponent(inst.name)}` },
-        { label: "restart-post", method: "POST", path: `/instance/restart/${encodeURIComponent(inst.name)}` },
-        { label: "logout-delete", method: "DELETE", path: `/instance/logout/${encodeURIComponent(inst.name)}` },
-        { label: "delete-delete", method: "DELETE", path: `/instance/delete/${encodeURIComponent(inst.name)}` },
-        { label: "delete-delete-force", method: "DELETE", path: `/instance/delete/${encodeURIComponent(inst.name)}?force=true` },
-      ]) {
-        try {
-          const resp = await apiCall(`${instApiUrl}${step.path}`, { method: step.method, headers: { "Content-Type": "application/json", apikey: instApiKey } });
-          const text = await resp.text();
-          attempts.push({ step: step.label, ok: resp.ok, status: resp.status, body: text.slice(0, 200) });
-        } catch (e) {
-          attempts.push({ step: step.label, ok: false, error: String(e instanceof Error ? e.message : e) });
+        // Uma sessão pode se recuperar entre a primeira consulta e a resposta sem QR.
+        if (mappedStatus !== "connected") {
+          for (let attempt = 0; attempt < (recover ? 4 : 1); attempt++) {
+            if (recover) await new Promise((resolve) => setTimeout(resolve, 1200));
+            const observed = await check();
+            if (observed.ok === false) return uncertainSession(observed.http);
+            if (observed.status === "connected") {
+              state = observed.state;
+              mappedStatus = "connected";
+              break;
+            }
+          }
+          if (mappedStatus !== "connected") {
+            return sessionResponse({
+              success: false, status: "pending",
+              error: "Conexão ainda não confirmada. Consulte Status em instantes. O FuneCob não solicitou o encerramento da sessão.",
+            }, 503);
+          }
         }
       }
-
-      const created = await createEvolutionInstance(apiCall, instApiUrl, instApiKey, inst.name, pixWebhookUrl);
-      attempts.push({ step: "create", ok: created.ok, status: created.status, body: created.body, has_qr: !!created.qrCode });
-
-      let qrCode = created.qrCode;
-      if (!qrCode) {
-        const qr = await requestQrCode(apiCall, instApiUrl, instApiKey, inst.name);
-        attempts.push({ step: "connect", ok: qr.ok, status: qr.status, body: qr.body, has_qr: !!qr.qrCode, shape: responseShape(qr.data) });
-        qrCode = qr.qrCode;
-      }
-
-      await supabase.from("whatsapp_instances").update({ status: qrCode ? "pairing" : "disconnected" }).eq("id", instance_id);
-      await supabase.from("system_logs").insert({
-        action: "whatsapp_instance_session_reset",
-        organization_id: inst.organization_id,
-        details: { instance_name: inst.name, attempts, has_qr: !!qrCode },
-      });
-
-      return new Response(JSON.stringify({
-        success: true,
-        instance_name: inst.name,
-        qr_code: qrCode,
-        attempts,
-      }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ─── CHECK STATUS ───
-    if (action === "check_status") {
-      if (!instance_id) {
-        return new Response(JSON.stringify({ error: "instance_id required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const { data: inst } = await supabase
-        .from("whatsapp_instances")
-        .select("*")
-        .eq("id", instance_id)
-        .single();
-
-      if (!inst) {
-        return new Response(JSON.stringify({ error: "Instance not found" }), {
-          status: 404,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const instApiUrl = resolveApiUrl(inst.api_url, apiHost);
-      const instApiKey = inst.api_key || globalApiKey;
-
-      let statusResp: Response;
-      try {
-        statusResp = await apiCall(`${instApiUrl}/instance/connectionState/${inst.name}`, {
-          method: "GET",
-          headers: { apikey: instApiKey },
-        });
-      } catch {
-        await supabase.from("whatsapp_instances").update({ status: "disconnected" }).eq("id", instance_id);
-        return new Response(JSON.stringify({ 
-          success: true, status: "disconnected", instance_name: inst.name,
-        }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      if (!statusResp.ok) {
-        return new Response(JSON.stringify({ 
-          success: true, status: "disconnected", instance_name: inst.name,
-        }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const statusData = await statusResp.json();
-      const state = statusData?.instance?.state || statusData?.state || "disconnected";
-
-      let mappedStatus = "disconnected";
-      if (state === "open" || state === "connected") mappedStatus = "connected";
-      else if (state === "connecting" || state === "qrcode") mappedStatus = "pairing";
 
       // Keep only one authoritative connection for the same routing slot.
       // Main instances compete only with other main instances; collector
@@ -692,7 +550,7 @@ Deno.serve(async (req) => {
       if (mappedStatus === "connected") {
         let staleQuery = supabase
           .from("whatsapp_instances")
-          .update({ status: "disconnected" })
+          .update({ status: "disconnected", recovery_after: null, recovery_attempts: 0 })
           .eq("organization_id", inst.organization_id)
           .eq("status", "connected")
           .neq("id", instance_id);
@@ -702,21 +560,29 @@ Deno.serve(async (req) => {
         await staleQuery;
       }
 
-      await supabase
+      const pendingRecovery = mappedStatus !== "connected" && (inst.status === "connected" || inst.recovery_after);
+      const { data: saved, error: saveError } = await supabase
         .from("whatsapp_instances")
-        .update({ status: mappedStatus, updated_at: new Date().toISOString() })
-        .eq("id", instance_id);
+        .update({
+          status: mappedStatus, updated_at: new Date().toISOString(),
+          recovery_after: pendingRecovery ? inst.recovery_after || new Date().toISOString() : null,
+          recovery_attempts: pendingRecovery ? inst.recovery_attempts || 0 : 0,
+        })
+        .eq("id", instance_id).eq("organization_id", authorizedOrg).eq("updated_at", inst.updated_at).select("id");
+      if (!saveError && !saved?.length) return sessionResponse({ error: "O estado mudou. Consulte Status novamente." }, 409);
+      if (saveError) return sessionResponse({ error: "Não foi possível salvar o estado da conexão." }, 503);
+      if (recover && initial.status !== "connected") {
+        await supabase.from("system_logs").insert({
+          action: "whatsapp_connection_restarted", organization_id: inst.organization_id,
+          details: { instance_name: inst.name, final_state: state },
+        });
+      }
 
       // Connected instances must always point to the PIX OCR webhook. This
       // self-heals older instances that were created before the webhook fix.
-      if (mappedStatus === "connected") {
+      if (action === "check_status" && mappedStatus === "connected") {
         try {
           const wh = await ensurePixWebhook(instApiUrl, instApiKey, inst.name, pixWebhookUrl, apiCall);
-          await supabase.from("global_settings").upsert({
-            key: "webhook_url",
-            value: pixWebhookUrl,
-            updated_at: new Date().toISOString(),
-          }, { onConflict: "key" });
           if (!wh.ok) {
             await supabase.from("system_logs").insert({
               action: "whatsapp_pix_webhook_config_failed",
@@ -725,11 +591,11 @@ Deno.serve(async (req) => {
             });
           }
         } catch (e) {
-          console.error("PIX webhook self-heal failed:", e);
+          console.error("PIX webhook self-heal failed");
           await supabase.from("system_logs").insert({
             action: "whatsapp_pix_webhook_config_error",
             organization_id: inst.organization_id,
-            details: { instance_name: inst.name, error: String(e instanceof Error ? e.message : e) },
+            details: { instance_name: inst.name, error: "Falha ao consultar a Evolution" },
           });
         }
       }
@@ -737,71 +603,6 @@ Deno.serve(async (req) => {
       return new Response(JSON.stringify({
         success: true, status: mappedStatus, raw_state: state, instance_name: inst.name,
       }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ─── RESTART CONNECTION WITHOUT LOSING PAIRING ───
-    if (action === "restart_connection") {
-      if (!instance_id) {
-        return new Response(JSON.stringify({ error: "instance_id required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const { data: inst } = await supabase
-        .from("whatsapp_instances")
-        .select("*")
-        .eq("id", instance_id)
-        .single();
-
-      if (!inst) {
-        return new Response(JSON.stringify({ error: "Instance not found" }), {
-          status: 404,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const instApiUrl = resolveApiUrl(inst.api_url, apiHost);
-      const instApiKey = inst.api_key || globalApiKey;
-      const restart = await apiCall(`${instApiUrl}/instance/restart/${encodeURIComponent(inst.name)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", apikey: instApiKey },
-      });
-      const restartBody = await restart.text();
-
-      if (!restart.ok) {
-        return new Response(JSON.stringify({ error: "Falha ao reiniciar a conexão", status: restart.status, details: restartBody.slice(0, 200) }), {
-          status: 502,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      let state = "restarting";
-      for (let attempt = 0; attempt < 8; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-        try {
-          const stateResponse = await apiCall(`${instApiUrl}/instance/connectionState/${encodeURIComponent(inst.name)}`, {
-            method: "GET",
-            headers: { apikey: instApiKey },
-          });
-          const statePayload = await stateResponse.json().catch(() => null);
-          state = statePayload?.instance?.state || statePayload?.state || "restarting";
-          if (state === "open" || state === "connected") break;
-        } catch { /* keep polling */ }
-      }
-
-      const mappedStatus = state === "open" || state === "connected" ? "connected" : "disconnected";
-      await supabase.from("whatsapp_instances").update({ status: mappedStatus }).eq("id", instance_id);
-      await supabase.from("system_logs").insert({
-        action: "whatsapp_connection_restarted",
-        organization_id: inst.organization_id,
-        details: { instance_name: inst.name, final_state: state },
-      });
-
-      return new Response(JSON.stringify({ success: mappedStatus === "connected", instance_name: inst.name, status: mappedStatus, raw_state: state }), {
-        status: mappedStatus === "connected" ? 200 : 503,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -859,7 +660,7 @@ Deno.serve(async (req) => {
             checks[check.name] = { ok: response.ok, status: response.status, payload };
           }
         } catch (error) {
-          checks[check.name] = { ok: false, error: String(error instanceof Error ? error.message : error) };
+          checks[check.name] = { ok: false, error: "Falha ao consultar a Evolution" };
         }
       }
 
@@ -947,16 +748,15 @@ Deno.serve(async (req) => {
       const instApiUrl = resolveApiUrl(inst.api_url, apiHost);
       const instApiKey = inst.api_key || globalApiKey;
 
-      try {
-        await apiCall(`${instApiUrl}/instance/logout/${inst.name}`, {
-          method: "DELETE",
-          headers: { apikey: instApiKey },
-        });
-      } catch (e) {
-        console.error("Logout error:", e);
-      }
-
-      await supabase.from("whatsapp_instances").update({ status: "disconnected" }).eq("id", instance_id);
+      const logout = await apiCall(`${instApiUrl}/instance/logout/${encodeURIComponent(inst.name)}`, {
+        method: "DELETE", headers: { apikey: instApiKey },
+      }).catch(() => null);
+      await logout?.body?.cancel().catch(() => {});
+      if (!logout?.ok) return uncertainSession(logout?.status);
+      const { error } = await supabase.from("whatsapp_instances").update({
+        status: "disconnected", recovery_after: null, recovery_attempts: 0, updated_at: new Date().toISOString(),
+      }).eq("id", instance_id).eq("organization_id", authorizedOrg);
+      if (error) return sessionResponse({ error: "Não foi possível atualizar o estado salvo." }, 503);
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -968,9 +768,9 @@ Deno.serve(async (req) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (error) {
-    console.error("WhatsApp manager error:", error);
+    console.error("WhatsApp manager error");
     return new Response(JSON.stringify({
-      error: error instanceof Error ? error.message : "Unknown error",
+      error: "Não foi possível concluir a operação de WhatsApp.",
     }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },

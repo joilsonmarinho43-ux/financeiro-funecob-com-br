@@ -99,10 +99,26 @@ check "/functions/v1/ (roteada)" test "$CODE_FNR" != "404"
 check "/realtime/v1/ (WebSocket 101)" test "$CODE_RT" = "101"
 
 echo "---------------- infraestrutura reutilizada ------------------"
-check "Evolution API (existente)" curl -fsS -o /dev/null --max-time 8 -H "apikey: ${EVOLUTION_API_KEY}" "${EV_HOST_URL%/}/"
-# O container do cron é o único com curl instalado; edge-runtime não possui.
-check "Evolution a partir do container" dc exec -T funecob-cron sh -c "curl -fsS -o /dev/null --max-time 8 -H 'apikey: ${EVOLUTION_API_KEY}' '${EVOLUTION_API_URL%/}/'"
-
+# As instâncias podem usar uma Evolution interna diferente do fallback do .env.
+# Teste pelo mesmo DNS da rede Docker. Não passe credenciais para hosts do banco.
+ev_routes="$(dc exec -T funecob-db psql -tAq -v ON_ERROR_STOP=1 \
+  -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" \
+  -c "select distinct rtrim(api_url, '/') from public.whatsapp_instances
+      where (status = 'connected' or recovery_after is not null) and api_url is not null
+      and api_url ~ '^http://[A-Za-z0-9_-]*evolution[A-Za-z0-9_-]*:[0-9]{2,5}/?$'" 2>/dev/null)"
+check "Consulta de rotas do WhatsApp" test "$?" -eq 0
+if [ -n "$ev_routes" ]; then
+  while IFS= read -r route; do
+    if [[ "$route" =~ ^http://[a-zA-Z0-9_-]*evolution[a-zA-Z0-9_-]*:[0-9]{2,5}$ ]]; then
+      check "Evolution API da instância na rede do FuneCob" dc exec -T funecob-cron curl -fsS -o /dev/null --max-time 8 "${route}/"
+    else
+      check "Endereço interno da Evolution" false
+    fi
+  done <<< "$ev_routes"
+else
+  check "Evolution API (padrão)" curl -fsS -o /dev/null --max-time 8 -H "apikey: ${EVOLUTION_API_KEY}" "${EV_HOST_URL%/}/"
+  check "Evolution a partir do container" dc exec -T funecob-cron curl -fsS -o /dev/null --max-time 8 -H "apikey: ${EVOLUTION_API_KEY}" "${EVOLUTION_API_URL%/}/"
+fi
 
 echo "------------------- isolamento de rede ----------------------"
 for c in funecob-db funecob-auth funecob-rest funecob-realtime funecob-storage funecob-edge-functions funecob-kong funecob-web funecob-cron; do

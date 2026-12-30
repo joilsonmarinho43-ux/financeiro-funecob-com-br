@@ -1419,6 +1419,9 @@ export type Database = {
       }
       whatsapp_instances: {
         Row: {
+          recovery_after: string | null
+          recovery_attempts: number
+          send_after: string | null
           api_key: string | null
           api_url: string | null
           collector_id: string | null
@@ -1431,6 +1434,9 @@ export type Database = {
           updated_at: string
         }
         Insert: {
+          recovery_after?: string | null
+          recovery_attempts?: number
+          send_after?: string | null
           api_key?: string | null
           api_url?: string | null
           collector_id?: string | null
@@ -1443,6 +1449,9 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          recovery_after?: string | null
+          recovery_attempts?: number
+          send_after?: string | null
           api_key?: string | null
           api_url?: string | null
           collector_id?: string | null
@@ -1574,6 +1583,11 @@ export type Database = {
       }
       whatsapp_queue: {
         Row: {
+          claimed_at: string | null
+          dispatch_started_at: string | null
+          provider_message_id: string | null
+          delivery_status: string | null
+          failed_at: string | null
           campaign_id: string | null
           created_at: string
           error_message: string | null
@@ -1586,6 +1600,11 @@ export type Database = {
           status: string
         }
         Insert: {
+          claimed_at?: string | null
+          dispatch_started_at?: string | null
+          provider_message_id?: string | null
+          delivery_status?: string | null
+          failed_at?: string | null
           campaign_id?: string | null
           created_at?: string
           error_message?: string | null
@@ -1598,6 +1617,11 @@ export type Database = {
           status?: string
         }
         Update: {
+          claimed_at?: string | null
+          dispatch_started_at?: string | null
+          provider_message_id?: string | null
+          delivery_status?: string | null
+          failed_at?: string | null
           campaign_id?: string | null
           created_at?: string
           error_message?: string | null
